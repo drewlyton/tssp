@@ -79,6 +79,22 @@ func newTestProxy(t *testing.T, backendURL string, identity *IdentityConfig, who
 	return server
 }
 
+func newPlainTestProxy(t *testing.T, backendURL string, identity *IdentityConfig, whois whoisFunc) *httptest.Server {
+	t.Helper()
+	backend, err := url.Parse(backendURL)
+	if err != nil {
+		t.Fatalf("parse backend URL: %v", err)
+	}
+	server := httptest.NewServer(newProxyHandler(proxyConfig{
+		Backend:  backend,
+		Identity: identity,
+		WhoIs:    whois,
+		Logf:     t.Logf,
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
 func getThroughProxy(t *testing.T, proxy *httptest.Server, path string, mutate func(*http.Request)) *http.Response {
 	t.Helper()
 	request, err := http.NewRequest(http.MethodGet, proxy.URL+path, nil)
@@ -159,6 +175,34 @@ func TestProxyInjectsIdentityAndStripsSpoofedHeaders(t *testing.T) {
 	// backend has to see the address this gateway accepted.
 	if got := headers.Values("X-Forwarded-For"); len(got) != 1 || strings.Contains(got[0], "203.0.113.9") {
 		t.Errorf("X-Forwarded-For = %v, want only the proxied client address", got)
+	}
+}
+
+func TestProxySetsHTTPForwardedProtoWhenInboundIsPlain(t *testing.T) {
+	backend := echoBackend(t)
+	proxy := newPlainTestProxy(t, backend.URL, nil, nil)
+
+	response := getThroughProxy(t, proxy, "/plain", func(r *http.Request) {
+		r.Host = "preview.tailnet.ts.net"
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set("X-Forwarded-Host", "spoofed.example")
+	})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", response.StatusCode)
+	}
+
+	var recorded recordedRequest
+	if err := json.NewDecoder(response.Body).Decode(&recorded); err != nil {
+		t.Fatalf("decode backend request: %v", err)
+	}
+	if recorded.Host != "preview.tailnet.ts.net" {
+		t.Errorf("host = %q, want the inbound host", recorded.Host)
+	}
+	if got := recorded.Headers.Get("X-Forwarded-Proto"); got != "http" {
+		t.Errorf("X-Forwarded-Proto = %q, want http for a plain inbound request", got)
+	}
+	if got := recorded.Headers.Get("X-Forwarded-Host"); got != "preview.tailnet.ts.net" {
+		t.Errorf("X-Forwarded-Host = %q", got)
 	}
 }
 
@@ -355,8 +399,11 @@ func TestProxyUpgradesWebsocketAndKeepsIdentity(t *testing.T) {
 			"Connection: Upgrade\r\n"+
 			"Upgrade: websocket\r\n"+
 			"Sec-WebSocket-Accept: %s\r\n"+
-			"X-Seen-Login: %s\r\n\r\n",
-			websocketAccept(r.Header.Get("Sec-WebSocket-Key")), r.Header.Get("Tailscale-User-Login"))
+			"X-Seen-Login: %s\r\n"+
+			"X-Seen-Host: %s\r\n\r\n",
+			websocketAccept(r.Header.Get("Sec-WebSocket-Key")),
+			r.Header.Get("Tailscale-User-Login"),
+			r.Host)
 		if err := buf.Flush(); err != nil {
 			return
 		}
@@ -425,6 +472,9 @@ func TestProxyUpgradesWebsocketAndKeepsIdentity(t *testing.T) {
 	}
 	if got := headers.Get("X-Seen-Login"); got != "alice@example.com" {
 		t.Errorf("X-Seen-Login = %q, want the injected identity", got)
+	}
+	if got := headers.Get("X-Seen-Host"); got != "preview.tailnet.ts.net" {
+		t.Errorf("X-Seen-Host = %q, want the inbound host preserved", got)
 	}
 
 	if _, err := fmt.Fprint(conn, "ping\n"); err != nil {

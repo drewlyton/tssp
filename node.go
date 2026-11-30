@@ -30,6 +30,11 @@ const (
 	controlWarningGrace    = 5 * time.Second
 	controlWarningInterval = 60 * time.Second
 
+	// The netmap can reach Running before it carries the DNS/HTTPS toggles,
+	// so `https: on` waits briefly for them instead of declaring a one-off
+	// stale snapshot a permanent configuration error.
+	httpsOnGrace = 10 * time.Second
+
 	listenAddrHTTP  = ":80"
 	listenAddrHTTPS = ":443"
 )
@@ -57,9 +62,10 @@ func newTailscaleServer(cfg Config, logf logger) *tsnet.Server {
 func run(ctx context.Context, cfg Config, out *emitter, logf logger) error {
 	server := newTailscaleServer(cfg, logf)
 	if err := server.Start(); err != nil {
-		// A start failure is local setup: an unusable state directory, a lock
-		// held by another process, or a missing log policy. Restarting repeats
-		// it, so this is a configuration error.
+		// A start failure is local setup: an unusable state directory, a
+		// missing log policy, or a backend initialization failure. Restarting
+		// repeats most of these until the environment is fixed, so report a
+		// configuration error instead of hot-looping.
 		return fatal(fmt.Errorf("start tsnet: %w", err))
 	}
 
@@ -103,6 +109,7 @@ func run(ctx context.Context, cfg Config, out *emitter, logf logger) error {
 	startedAt := time.Now()
 	lastState := ""
 	var lastWarn time.Time
+	var httpsUnavailableSince time.Time
 	poll := time.NewTimer(0)
 	defer poll.Stop()
 
@@ -150,11 +157,30 @@ func run(ctx context.Context, cfg Config, out *emitter, logf logger) error {
 				continue
 			}
 			if err := servers.serve(server, cfg, status, handler, out); err != nil {
+				// A missing HTTPS toggle can be a netmap snapshot that is still
+				// catching up. Keep polling for a short grace period before
+				// treating `https: on` as an unfixable configuration error.
+				if errors.Is(err, errHTTPSUnavailable) {
+					if httpsUnavailableSince.IsZero() {
+						httpsUnavailableSince = time.Now()
+						logf("tssp: %v; waiting up to %s for the netmap", err, httpsOnGrace)
+					}
+					if time.Since(httpsUnavailableSince) < httpsOnGrace {
+						continue
+					}
+				}
 				return err
 			}
 			started = true
 		}
 	}
+}
+
+// tailnetListener is the subset of *tsnet.Server that serve needs. Tests
+// substitute loopback listeners so the bind-then-report path is hermetic.
+type tailnetListener interface {
+	Listen(network, addr string) (net.Listener, error)
+	ListenTLS(network, addr string) (net.Listener, error)
 }
 
 type httpServers struct {
@@ -168,7 +194,7 @@ type httpServers struct {
 // serve binds the tailnet listeners and only then publishes `running`, so the
 // supervisor never advertises a URL that cannot accept a connection.
 func (h *httpServers) serve(
-	server *tsnet.Server,
+	server tailnetListener,
 	cfg Config,
 	status *ipnstate.Status,
 	handler http.Handler,
@@ -256,6 +282,12 @@ func runningEventFor(status *ipnstate.Status, tls bool) (runningEvent, error) {
 	}
 
 	dnsName := strings.TrimSuffix(status.Self.DNSName, ".")
+	if tls && dnsName == "" {
+		// A TLS certificate only matches a DNS name. Falling back to the
+		// tailnet IP would advertise (and redirect to) an https URL that no
+		// certificate covers.
+		return runningEvent{}, errors.New("tailscale status has no DNS name for a TLS listener")
+	}
 	ips := make([]string, 0, len(status.TailscaleIPs))
 	for _, ip := range status.TailscaleIPs {
 		ips = append(ips, ip.String())

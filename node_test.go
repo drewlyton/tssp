@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -119,6 +124,17 @@ func TestRunningEventFallsBackToTailnetIP(t *testing.T) {
 	}
 }
 
+func TestRunningEventRejectsTLSWithoutDNSName(t *testing.T) {
+	status := &ipnstate.Status{
+		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.9")},
+		Self:         &ipnstate.PeerStatus{},
+	}
+
+	if _, err := runningEventFor(status, true); err == nil {
+		t.Fatal("runningEventFor with TLS and no DNS name succeeded, want error")
+	}
+}
+
 func TestRunningEventRequiresSelfNode(t *testing.T) {
 	if _, err := runningEventFor(nil, true); err == nil {
 		t.Fatal("runningEventFor(nil) succeeded, want error")
@@ -158,5 +174,161 @@ func TestControlWarningIsQuietDuringGraceAndDeduped(t *testing.T) {
 	auth := &ipnstate.Status{BackendState: "NeedsLogin", AuthURL: "https://login.tailscale.com/a/x"}
 	if _, warn := controlWarning(auth, start, "", time.Time{}, start.Add(time.Minute)); warn {
 		t.Fatal("warned while an interactive login URL is available")
+	}
+}
+
+type fakeTailnet struct {
+	mu       sync.Mutex
+	calls    []string
+	failNext bool
+}
+
+func (f *fakeTailnet) listen(network, addr string) (net.Listener, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, addr)
+	if f.failNext {
+		f.failNext = false
+		return nil, errors.New("bind failed")
+	}
+	return net.Listen("tcp", "127.0.0.1:0")
+}
+
+func (f *fakeTailnet) Listen(network, addr string) (net.Listener, error) {
+	return f.listen(network, addr)
+}
+
+func (f *fakeTailnet) ListenTLS(network, addr string) (net.Listener, error) {
+	return f.listen(network, addr)
+}
+
+func (f *fakeTailnet) Calls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
+}
+
+func decodeRunningEvent(t *testing.T, buf *bytes.Buffer) runningEvent {
+	t.Helper()
+	line, err := buf.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read running event: %v (buffer %q)", err, buf.String())
+	}
+	var event runningEvent
+	if err := json.Unmarshal([]byte(line), &event); err != nil {
+		t.Fatalf("decode running event %q: %v", line, err)
+	}
+	if event.Event != "running" {
+		t.Fatalf("event = %q, want running", event.Event)
+	}
+	return event
+}
+
+func TestServeBindsHTTPSAndRedirectBeforeRunning(t *testing.T) {
+	fake := &fakeTailnet{}
+	status := syntheticStatus(true, []string{"preview.tailnet.ts.net"})
+	status.Self = &ipnstate.PeerStatus{DNSName: "preview.tailnet.ts.net."}
+	var out bytes.Buffer
+
+	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
+	defer servers.shutdown()
+
+	err := servers.serve(fake, Config{HTTPS: httpsAuto}, status, http.NotFoundHandler(), newEmitter(&out))
+	if err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+
+	event := decodeRunningEvent(t, &out)
+	if !event.TLS || event.URL != "https://preview.tailnet.ts.net" {
+		t.Errorf("event = %+v, want TLS on the MagicDNS name", event)
+	}
+
+	calls := fake.Calls()
+	if len(calls) != 2 || calls[0] != listenAddrHTTPS || calls[1] != listenAddrHTTP {
+		t.Errorf("listen calls = %v, want [%s %s]", calls, listenAddrHTTPS, listenAddrHTTP)
+	}
+}
+
+func TestServeUsesPlainHTTPWhenTLSIsOff(t *testing.T) {
+	fake := &fakeTailnet{}
+	status := syntheticStatus(true, []string{"preview.tailnet.ts.net"})
+	status.Self = &ipnstate.PeerStatus{DNSName: "preview.tailnet.ts.net."}
+	var out bytes.Buffer
+
+	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
+	defer servers.shutdown()
+
+	if err := servers.serve(fake, Config{HTTPS: httpsOff}, status, http.NotFoundHandler(), newEmitter(&out)); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+
+	event := decodeRunningEvent(t, &out)
+	if event.TLS || event.URL != "http://preview.tailnet.ts.net" {
+		t.Errorf("event = %+v, want plain HTTP", event)
+	}
+	if calls := fake.Calls(); len(calls) != 1 || calls[0] != listenAddrHTTP {
+		t.Errorf("listen calls = %v, want only %s", calls, listenAddrHTTP)
+	}
+}
+
+func TestServeHTTPSOnWithoutTLSIsFatalAndBindsNothing(t *testing.T) {
+	fake := &fakeTailnet{}
+	status := syntheticStatus(false, nil)
+	status.Self = &ipnstate.PeerStatus{DNSName: "preview.tailnet.ts.net."}
+
+	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
+	err := servers.serve(fake, Config{HTTPS: httpsOn}, status, http.NotFoundHandler(), newEmitter(io.Discard))
+	if err == nil {
+		t.Fatal("serve succeeded, want a fatal HTTPS error")
+	}
+	if !isFatal(err) || !errors.Is(err, errHTTPSUnavailable) {
+		t.Errorf("error = %v, want fatal errHTTPSUnavailable", err)
+	}
+	if calls := fake.Calls(); len(calls) != 0 {
+		t.Errorf("listen calls = %v, want none before the HTTPS check", calls)
+	}
+}
+
+func TestServeBindFailureIsRetryableAndReportsNoRunning(t *testing.T) {
+	fake := &fakeTailnet{failNext: true}
+	status := syntheticStatus(true, []string{"preview.tailnet.ts.net"})
+	status.Self = &ipnstate.PeerStatus{DNSName: "preview.tailnet.ts.net."}
+	var out bytes.Buffer
+
+	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
+	err := servers.serve(fake, Config{HTTPS: httpsAuto}, status, http.NotFoundHandler(), newEmitter(&out))
+	if err == nil {
+		t.Fatal("serve succeeded, want a bind error")
+	}
+	if isFatal(err) {
+		t.Errorf("error = %v, want retryable", err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("stdout = %q, want no running event after a bind failure", out.String())
+	}
+}
+
+type failingListener struct{}
+
+func (failingListener) Accept() (net.Conn, error) { return nil, errors.New("accept failed") }
+func (failingListener) Close() error              { return nil }
+func (failingListener) Addr() net.Addr            { return fakeAddr("failing") }
+
+type fakeAddr string
+
+func (a fakeAddr) Network() string { return "fake" }
+func (a fakeAddr) String() string  { return string(a) }
+
+func TestListenerDeathIsReportedAsRetryable(t *testing.T) {
+	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
+	servers.start(failingListener{}, http.NotFoundHandler())
+
+	select {
+	case err := <-servers.errs:
+		if err == nil || !strings.Contains(err.Error(), "serve:") {
+			t.Errorf("error = %v, want a serve error", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("listener death was not reported")
 	}
 }

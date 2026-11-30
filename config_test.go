@@ -154,6 +154,26 @@ func TestParseConfigRejectsInvalidInput(t *testing.T) {
 			line: `{"state_dir":"/state","backend_addr":"http://127.0.0.1:4000"}`,
 			want: "backend_addr",
 		},
+		"backend with non-numeric port": {
+			line: `{"state_dir":"/state","backend_addr":"127.0.0.1:notaport"}`,
+			want: "port must be a number",
+		},
+		"backend with out-of-range port": {
+			line: `{"state_dir":"/state","backend_addr":"127.0.0.1:70000"}`,
+			want: "port must be a number",
+		},
+		"backend without host": {
+			line: `{"state_dir":"/state","backend_addr":":4000"}`,
+			want: "host is required",
+		},
+		"backend with credentials": {
+			line: `{"state_dir":"/state","backend_addr":"user@127.0.0.1:4000"}`,
+			want: "host:port only",
+		},
+		"backend with path": {
+			line: `{"state_dir":"/state","backend_addr":"127.0.0.1:4000/path"}`,
+			want: "backend_addr",
+		},
 		"invalid login header": {
 			line: `{"state_dir":"/state","backend_addr":"127.0.0.1:4000","identity":{"login_header":"Bad Header"}}`,
 			want: "identity.login_header",
@@ -182,6 +202,13 @@ func TestParseConfigRejectsInvalidInput(t *testing.T) {
 				t.Errorf("error = %q, want it to contain %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestParseConfigAcceptsIPv6Backend(t *testing.T) {
+	cfg := mustParseConfig(t, `{"state_dir":"/state","backend_addr":"[::1]:4000"}`)
+	if cfg.BackendAddr != "[::1]:4000" {
+		t.Errorf("BackendAddr = %q", cfg.BackendAddr)
 	}
 }
 

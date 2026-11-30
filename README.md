@@ -61,7 +61,7 @@ Closing stdin, `SIGTERM`, or `SIGINT` requests shutdown.
 | `control_url` | upstream default | For a non-default control plane (for example Headscale). |
 | `tags` | none | Generic, repeatable. The key must be allowed to advertise them. |
 | `https` | `auto` | `auto`, `on`, or `off`. See below. |
-| `backend_addr` | required | `host:port` only; tssp prepends `http://`. |
+| `backend_addr` | required | `host:port` only, numeric port 1–65535; tssp prepends `http://`. |
 | `ephemeral` | `true` | An explicit `false` registers a non-ephemeral node. |
 | `identity` | disabled | Optional. Injection is enabled only when `login_header` is set. |
 
@@ -76,8 +76,9 @@ Unknown fields are ignored for forward compatibility. Invalid values are fatal.
 ```
 
 - `login` appears only when the node needs interactive authorization, and is
-  deduplicated by URL. A keyed deploy should never emit it; if it does, the key
-  is wrong.
+  deduplicated by URL. Because `auth_key` is required, a `login` event is a
+  misconfiguration signal (a bad, expired, or rejected key) rather than an
+  invitation to log in interactively. A working keyed deploy never emits it.
 - `running` is emitted **only after the listeners are bound**, so a supervisor
   never advertises a URL that cannot accept a connection. `url` is the URL to
   hand to the application. `dns_name` has no trailing dot. `key_expiry` is
@@ -89,7 +90,7 @@ Unknown fields are ignored for forward compatibility. Invalid values are fatal.
 | Code | Meaning |
 |---|---|
 | `0` | Clean shutdown. |
-| `1` | Retryable: control unreachable, or a listener died after binding. |
+| `1` | Retryable: a listener died after binding, or local setup failed transiently. A merely unreachable control server is retried in-process and does not exit by itself. |
 | `78` | `EX_CONFIG`: fatal, restarting repeats it. |
 
 `78` is deliberately not `2`, because the Go runtime exits `2` on a panic and a
@@ -111,6 +112,10 @@ With TLS enabled, `:80` answers with a `308 Permanent Redirect` to the HTTPS
 URL, preserving method and body. Certificates are fetched per handshake and
 renewed by tsnet. Public device names appear in Certificate Transparency logs;
 that is the admin's opt-in decision.
+
+The netmap can report the node as Running a moment before it carries the DNS
+toggles. For `https: on`, tssp waits up to 10 seconds for `MagicDNSEnabled` and
+`CertDomains` before treating their absence as a fatal configuration error.
 
 ## Proxy behavior
 
@@ -214,11 +219,15 @@ go test -race ./...
 
 The hermetic suite covers config parsing and validation, hostname
 sanitization, HTTPS planning, identity injection and stripping, SSE flushing,
-websocket upgrades, `Host` preservation, and `X-Forwarded-Proto`, all against
-loopback `httptest` backends with an injected fake `WhoIs`.
+websocket upgrades, `Host` preservation, `X-Forwarded-Proto` in both TLS and
+plain modes, listener bind order, `running` only after both binds, and
+listener-death reporting. Proxy tests use loopback `httptest` backends with an
+injected fake `WhoIs`; listener tests use in-process loopback listeners.
 
 The real-tailnet smoke test is behind a build tag because it needs a tagged auth
-key and creates an externally visible node:
+key and creates an externally visible node. It drives `serve` (plan, bind, emit
+`running`), requests through the node, and checks the `:80` redirect when TLS is
+available:
 
 ```sh
 TSSP_TEST_AUTHKEY=tskey-auth-... \

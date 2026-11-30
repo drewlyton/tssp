@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -70,7 +72,7 @@ func (c Config) EphemeralNode() bool {
 }
 
 // NodeDir is the per-node state directory. tsnet keeps tailscaled.state here,
-// so one hostname gets one node and two invocations never share a lock.
+// so one hostname gets one node directory.
 func (c Config) NodeDir() string {
 	return filepath.Join(c.StateDir, c.Hostname)
 }
@@ -92,11 +94,8 @@ func parseConfig(data []byte) (Config, error) {
 	cfg.ControlURL = strings.TrimSpace(cfg.ControlURL)
 
 	cfg.BackendAddr = strings.TrimSpace(cfg.BackendAddr)
-	if cfg.BackendAddr == "" {
-		return Config{}, errors.New("config: backend_addr is required")
-	}
-	if _, _, err := net.SplitHostPort(cfg.BackendAddr); err != nil {
-		return Config{}, fmt.Errorf("config: backend_addr %q: %w", cfg.BackendAddr, err)
+	if err := validateBackendAddr(cfg.BackendAddr); err != nil {
+		return Config{}, err
 	}
 
 	mode, err := parseHTTPSMode(cfg.HTTPS)
@@ -114,6 +113,41 @@ func parseConfig(data []byte) (Config, error) {
 	cfg.Identity = identity
 
 	return cfg, nil
+}
+
+// validateBackendAddr requires a bare host:port that can be dialed as an HTTP
+// backend. It runs before tsnet starts, so a typo is a pure config error and
+// never creates a state directory or enrolls a node first.
+func validateBackendAddr(addr string) error {
+	if addr == "" {
+		return errors.New("config: backend_addr is required")
+	}
+
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("config: backend_addr %q: %w", addr, err)
+	}
+	if host == "" {
+		return fmt.Errorf("config: backend_addr %q: host is required", addr)
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return fmt.Errorf("config: backend_addr %q: port must be a number from 1 to 65535", addr)
+	}
+
+	// url.Parse is the same parser run uses. Requiring the parsed host to be
+	// the entire input rejects credentials, paths, and queries so the contract
+	// stays a plain host:port.
+	parsed, err := url.Parse("http://" + addr)
+	if err != nil {
+		return fmt.Errorf("config: backend_addr %q: %w", addr, err)
+	}
+	if parsed.Host != addr || parsed.User != nil || parsed.Path != "" ||
+		parsed.RawQuery != "" || parsed.Fragment != "" {
+		return fmt.Errorf("config: backend_addr %q: must be host:port only", addr)
+	}
+
+	return nil
 }
 
 func parseHTTPSMode(raw string) (string, error) {

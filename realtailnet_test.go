@@ -14,6 +14,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -95,43 +96,33 @@ func TestRealTailnet(t *testing.T) {
 	dnsName := strings.TrimSuffix(status.Self.DNSName, ".")
 	t.Logf("node came up as %s (%v)", dnsName, status.TailscaleIPs)
 
-	plan, err := planHTTPS(cfg.HTTPS, status)
-	if err != nil {
-		t.Fatalf("planHTTPS: %v", err)
-	}
-	event, err := runningEventFor(status, plan.TLS)
-	if err != nil {
-		t.Fatalf("runningEventFor: %v", err)
-	}
-	if event.Event != "running" || !strings.Contains(event.URL, dnsName) {
-		t.Fatalf("running event = %+v, want URL for %s", event, dnsName)
-	}
-	t.Logf("would emit: %+v", event)
-
 	backendURL, err := parseBackend(backend.URL)
 	if err != nil {
 		t.Fatalf("parse backend URL: %v", err)
 	}
 	handler := newProxyHandler(proxyConfig{Backend: backendURL, Logf: t.Logf})
 
-	var listener net.Listener
+	// Exercise the real plan -> bind -> running path, not a hand-built
+	// listener that bypasses it.
+	var out bytes.Buffer
+	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
+	defer servers.shutdown()
+	if err := servers.serve(server, cfg, status, handler, newEmitter(&out)); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+
+	event := decodeRunningEvent(t, &out)
+	if !strings.Contains(event.URL, dnsName) {
+		t.Fatalf("running event = %+v, want URL for %s", event, dnsName)
+	}
+	t.Logf("emitted: %+v", event)
+
 	port := "80"
 	scheme := "http"
-	if plan.TLS {
+	if event.TLS {
 		port = "443"
 		scheme = "https"
-		listener, err = server.ListenTLS("tcp", ":"+port)
-	} else {
-		listener, err = server.Listen("tcp", ":"+port)
 	}
-	if err != nil {
-		t.Fatalf("listen on :%s: %v", port, err)
-	}
-	defer listener.Close()
-
-	httpServer := &http.Server{Handler: handler}
-	go httpServer.Serve(listener)
-	defer httpServer.Close()
 
 	if len(status.TailscaleIPs) == 0 {
 		t.Fatal("status has no tailnet IP to dial")
@@ -142,7 +133,7 @@ func TestRealTailnet(t *testing.T) {
 			return server.Dial(ctx, network, net.JoinHostPort(ip.String(), port))
 		},
 	}
-	if plan.TLS {
+	if event.TLS {
 		transport.TLSClientConfig = &tls.Config{ServerName: dnsName}
 	}
 	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
@@ -165,6 +156,36 @@ func TestRealTailnet(t *testing.T) {
 	}
 	if got := response.Header.Get("X-Backend-Proto"); got != scheme {
 		t.Errorf("X-Forwarded-Proto = %q, want %q", got, scheme)
+	}
+
+	if event.TLS {
+		redirectTransport := &http.Transport{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return server.Dial(ctx, network, net.JoinHostPort(ip.String(), "80"))
+			},
+		}
+		redirectClient := &http.Client{
+			Transport: redirectTransport,
+			Timeout:   30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		redirectRequest, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+dnsName+"/health?redirect=1", nil)
+		if err != nil {
+			t.Fatalf("new redirect request: %v", err)
+		}
+		redirectResponse, err := redirectClient.Do(redirectRequest)
+		if err != nil {
+			t.Fatalf("redirect request through :80: %v", err)
+		}
+		defer redirectResponse.Body.Close()
+		if redirectResponse.StatusCode != http.StatusPermanentRedirect {
+			t.Errorf(":80 status = %d, want 308", redirectResponse.StatusCode)
+		}
+		if want := "https://" + dnsName + "/health?redirect=1"; redirectResponse.Header.Get("Location") != want {
+			t.Errorf("Location = %q, want %q", redirectResponse.Header.Get("Location"), want)
+		}
 	}
 }
 
