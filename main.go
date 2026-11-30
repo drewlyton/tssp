@@ -62,17 +62,14 @@ func runMain(stdin io.Reader, stdout, stderr io.Writer) int {
 	cfg, rest, err := readConfig(stdin)
 	if err != nil {
 		logf("tssp: %v", err)
-		newEmitter(stdout).error(err.Error())
+		newEmitter(stdout, false).error(err.Error())
 		return exitFatal
 	}
-	if err := resolveAuthKey(&cfg, os.Getenv); err != nil {
-		logf("tssp: %v", err)
-		newEmitter(stdout).error(err.Error())
-		return exitFatal
-	}
+	applyAuthKey(&cfg, os.Getenv)
 
-	out := newEmitter(stdout)
-	logf("tssp: starting hostname=%s backend=%s https=%s", cfg.Hostname, cfg.BackendAddr, cfg.HTTPS)
+	out := newEmitter(stdout, cfg.QR)
+	logf("tssp: starting hostname=%s backend=%s https=%s auth=%s",
+		cfg.Hostname, cfg.BackendAddr, cfg.HTTPS, authMode(cfg.AuthKey))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -93,6 +90,14 @@ func runMain(stdin io.Reader, stdout, stderr io.Writer) int {
 		return exitStatusFor(err)
 	}
 	return 0
+}
+
+// authMode keeps the startup log useful without ever printing the key.
+func authMode(key string) string {
+	if key == "" {
+		return "interactive"
+	}
+	return "key"
 }
 
 // readConfig consumes the single startup line and returns the reader for the

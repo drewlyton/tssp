@@ -13,7 +13,6 @@ func TestRunMainReportsUnusableConfigAsFatal(t *testing.T) {
 		"not json":           "not json\n",
 		"missing backend":    `{"state_dir":"/tmp/tssp"}` + "\n",
 		"unknown https mode": `{"state_dir":"/tmp/tssp","backend_addr":"127.0.0.1:4000","https":"maybe"}` + "\n",
-		"missing auth key":   `{"state_dir":"/tmp/tssp","backend_addr":"127.0.0.1:4000"}` + "\n",
 	}
 
 	for name, stdin := range cases {

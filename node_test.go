@@ -233,7 +233,7 @@ func TestServeBindsHTTPSAndRedirectBeforeRunning(t *testing.T) {
 	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
 	defer servers.shutdown()
 
-	err := servers.serve(fake, Config{HTTPS: httpsAuto}, status, http.NotFoundHandler(), newEmitter(&out))
+	err := servers.serve(fake, Config{HTTPS: httpsAuto}, status, http.NotFoundHandler(), newEmitter(&out, false))
 	if err != nil {
 		t.Fatalf("serve: %v", err)
 	}
@@ -258,7 +258,7 @@ func TestServeUsesPlainHTTPWhenTLSIsOff(t *testing.T) {
 	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
 	defer servers.shutdown()
 
-	if err := servers.serve(fake, Config{HTTPS: httpsOff}, status, http.NotFoundHandler(), newEmitter(&out)); err != nil {
+	if err := servers.serve(fake, Config{HTTPS: httpsOff}, status, http.NotFoundHandler(), newEmitter(&out, false)); err != nil {
 		t.Fatalf("serve: %v", err)
 	}
 
@@ -277,7 +277,7 @@ func TestServeHTTPSOnWithoutTLSIsFatalAndBindsNothing(t *testing.T) {
 	status.Self = &ipnstate.PeerStatus{DNSName: "preview.tailnet.ts.net."}
 
 	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
-	err := servers.serve(fake, Config{HTTPS: httpsOn}, status, http.NotFoundHandler(), newEmitter(io.Discard))
+	err := servers.serve(fake, Config{HTTPS: httpsOn}, status, http.NotFoundHandler(), newEmitter(io.Discard, false))
 	if err == nil {
 		t.Fatal("serve succeeded, want a fatal HTTPS error")
 	}
@@ -296,7 +296,7 @@ func TestServeBindFailureIsRetryableAndReportsNoRunning(t *testing.T) {
 	var out bytes.Buffer
 
 	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
-	err := servers.serve(fake, Config{HTTPS: httpsAuto}, status, http.NotFoundHandler(), newEmitter(&out))
+	err := servers.serve(fake, Config{HTTPS: httpsAuto}, status, http.NotFoundHandler(), newEmitter(&out, false))
 	if err == nil {
 		t.Fatal("serve succeeded, want a bind error")
 	}

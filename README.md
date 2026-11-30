@@ -36,6 +36,7 @@ newline-delimited JSON. Human-readable diagnostics go to `stderr`.
   "control_url": "",
   "tags": ["tag:dev-preview"],
   "https": "auto",
+  "qr": true,
   "backend_addr": "127.0.0.1:31544",
   "ephemeral": true,
   "identity": {
@@ -57,11 +58,12 @@ Closing stdin, `SIGTERM`, or `SIGINT` requests shutdown.
 |---|---|---|
 | `state_dir` | required | Node state lives in `<state_dir>/<sanitized-hostname>/tailscaled.state`. |
 | `hostname` | `tssp` | Sanitized to a DNS label. Control may suffix a collision. |
-| `auth_key` | `TS_AUTHKEY`, then `TS_AUTH_KEY` | Required. Never read from argv. |
+| `auth_key` | `TS_AUTHKEY`, then `TS_AUTH_KEY`, then interactive login | Optional. Never read from argv. Empty starts interactive authorization. |
 | `control_url` | upstream default | For a non-default control plane (for example Headscale). |
 | `tags` | none | Generic, repeatable. The key must be allowed to advertise them. |
 | `https` | `auto` | `auto`, `on`, or `off`. See below. |
 | `backend_addr` | required | `host:port` only, numeric port 1–65535; tssp prepends `http://`. |
+| `qr` | `false` | Emit a `qr` event with printable lines alongside `login`. Ebb sets this by default. |
 | `ephemeral` | `true` | An explicit `false` registers a non-ephemeral node. |
 | `identity` | disabled | Optional. Injection is enabled only when `login_header` is set. |
 
@@ -71,14 +73,18 @@ Unknown fields are ignored for forward compatibility. Invalid values are fatal.
 
 ```json
 {"event":"login","url":"https://login.tailscale.com/a/..."}
+{"event":"qr","url":"https://login.tailscale.com/a/...","lines":["...","..."]}
 {"event":"running","url":"https://preview-abc.tailnet.ts.net","dns_name":"preview-abc.tailnet.ts.net","ips":["100.x.y.z"],"tls":true,"tags":["tag:dev-preview"],"key_expiry":"2026-..."}
 {"event":"error","message":"..."}
 ```
 
-- `login` appears only when the node needs interactive authorization, and is
-  deduplicated by URL. Because `auth_key` is required, a `login` event is a
-  misconfiguration signal (a bad, expired, or rejected key) rather than an
-  invitation to log in interactively. A working keyed deploy never emits it.
+- `login` appears when the node needs interactive authorization, and is
+  deduplicated by URL. With no `auth_key`, this is the normal first-run path:
+  the user opens the URL and authorizes the node. With a key, it is a
+  misconfiguration signal (a bad, expired, or rejected key); a working keyed
+  deploy never emits it.
+- `qr` is emitted with the same URL when `qr` is true. `lines` are half-block QR
+  rows with no ANSI escapes, meant to be printed raw by the supervisor.
 - `running` is emitted **only after the listeners are bound**, so a supervisor
   never advertises a URL that cannot accept a connection. `url` is the URL to
   hand to the application. `dns_name` has no trailing dot. `key_expiry` is
@@ -95,6 +101,18 @@ Unknown fields are ignored for forward compatibility. Invalid values are fatal.
 
 `78` is deliberately not `2`, because the Go runtime exits `2` on a panic and a
 crash must stay retryable.
+
+### Interactive login
+
+Omit `auth_key` (and leave `TS_AUTHKEY`/`TS_AUTH_KEY` unset) to let tsnet use
+interactive authorization. tssp emits `login` with the authorization URL, plus
+`qr` when configured, and waits. Once the user authorizes the node, it reaches
+`running` and starts proxying. The node state is kept under `state_dir`, so a
+restart before the node is reaped reuses the same identity and URL.
+
+Tags are fixed when a node first joins. An interactive login normally produces
+an untagged node; use a tagged auth key when the node must carry a tag. An
+untagged node also has a key expiry, which `running.key_expiry` reports.
 
 ## HTTPS planning
 
@@ -164,7 +182,8 @@ identity headers.
   directory already holds an enrolled node, the key is ignored unless
   `TSNET_FORCE_LOGIN=1`.
 - Tags are advertised from config. Control may accept or reject them; the key
-  must carry exactly those tags or own them.
+  must carry exactly those tags or own them. Interactive login normally
+  produces an untagged node, and tags are fixed at first login.
 - Ephemeral is the default. Control reaps an offline ephemeral node after
   30–60 minutes. A restart with the same state directory and name before then
   reuses the node and URL.
@@ -204,6 +223,16 @@ JSON
 } | ./tssp
 ```
 
+For interactive login, remove `auth_key` and leave `TS_AUTHKEY`/`TS_AUTH_KEY`
+unset. Add `"qr": true` if the supervisor prints a QR. stdout then starts with:
+
+```json
+{"event":"login","url":"https://login.tailscale.com/a/..."}
+{"event":"qr","url":"https://login.tailscale.com/a/...","lines":["...","..."]}
+```
+
+After the user authorizes the node, the normal `running` event follows.
+
 Once the listeners are bound, stdout carries:
 
 ```json
@@ -220,11 +249,12 @@ go test -race ./...
 ```
 
 The hermetic suite covers config parsing and validation, hostname
-sanitization, HTTPS planning, identity injection and stripping, SSE flushing,
-websocket upgrades, `Host` preservation, `X-Forwarded-Proto` in both TLS and
-plain modes, listener bind order, `running` only after both binds, and
-listener-death reporting. Proxy tests use loopback `httptest` backends with an
-injected fake `WhoIs`; listener tests use in-process loopback listeners.
+sanitization, HTTPS planning, login/QR event deduplication, identity injection
+and stripping, SSE flushing, websocket upgrades, `Host` preservation,
+`X-Forwarded-Proto` in both TLS and plain modes, listener bind order, `running`
+only after both binds, and listener-death reporting. Proxy tests use loopback
+`httptest` backends with an injected fake `WhoIs`; listener tests use in-process
+loopback listeners.
 
 The real-tailnet smoke test is behind a build tag because it needs a tagged auth
 key and creates an externally visible node. It drives `serve` (plan, bind, emit

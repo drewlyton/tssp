@@ -36,6 +36,10 @@ type Config struct {
 	HTTPS       string   `json:"https"`
 	BackendAddr string   `json:"backend_addr"`
 
+	// QR asks tssp to emit a `qr` event alongside `login`, matching ebb's
+	// existing gateway contract. It has no effect without an auth URL.
+	QR bool `json:"qr"`
+
 	// Ephemeral is a pointer so an omitted field can default to true while an
 	// explicit false still means false.
 	Ephemeral *bool `json:"ephemeral"`
@@ -286,19 +290,18 @@ func sanitizeHostname(raw string) string {
 	return label
 }
 
-// resolveAuthKey applies the documented precedence for the key tssp passes to
-// tsnet: config first, then TS_AUTHKEY, then TS_AUTH_KEY. tsnet itself would
-// also read the environment, but resolving here gives a precise fatal config
-// error instead of an interactive login attempt.
-func resolveAuthKey(cfg *Config, getenv func(string) string) error {
+// applyAuthKey applies the documented precedence for the key tssp passes to
+// tsnet: config first, then TS_AUTHKEY, then TS_AUTH_KEY. An empty key is
+// valid: tsnet then uses its remaining credential sources, including the
+// interactive login URL tssp publishes as a `login` event.
+func applyAuthKey(cfg *Config, getenv func(string) string) {
 	if cfg.AuthKey != "" {
-		return nil
+		return
 	}
 	for _, name := range []string{"TS_AUTHKEY", "TS_AUTH_KEY"} {
 		if key := strings.TrimSpace(getenv(name)); key != "" {
 			cfg.AuthKey = key
-			return nil
+			return
 		}
 	}
-	return errors.New("config: auth_key is required (set it in the config or TS_AUTHKEY)")
 }

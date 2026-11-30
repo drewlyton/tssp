@@ -2,13 +2,14 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 )
 
 func TestEmitterWritesCompactNDJSON(t *testing.T) {
 	var buf bytes.Buffer
-	out := newEmitter(&buf)
+	out := newEmitter(&buf, false)
 
 	out.write(runningEvent{
 		Event:   "running",
@@ -39,7 +40,7 @@ func TestEmitterWritesCompactNDJSON(t *testing.T) {
 
 func TestEmitterDeduplicatesLoginURLs(t *testing.T) {
 	var buf bytes.Buffer
-	out := newEmitter(&buf)
+	out := newEmitter(&buf, false)
 
 	out.notifyAuthURL("https://login.tailscale.com/a/one")
 	out.notifyAuthURL("https://login.tailscale.com/a/one")
@@ -56,5 +57,51 @@ func TestEmitterDeduplicatesLoginURLs(t *testing.T) {
 	}
 	if !strings.Contains(lines[1], `/a/two`) {
 		t.Errorf("second line = %q", lines[1])
+	}
+}
+
+func TestEmitterEmitsQRWithLoginWhenEnabled(t *testing.T) {
+	var buf bytes.Buffer
+	out := newEmitter(&buf, true)
+
+	first := "https://login.tailscale.com/a/one"
+	out.notifyAuthURL(first)
+	out.notifyAuthURL(first) // duplicate URL must not duplicate the QR
+	out.notifyAuthURL("https://login.tailscale.com/a/two")
+
+	lines := strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("lines = %d, want 4: %q", len(lines), buf.String())
+	}
+
+	var event qrEvent
+	if err := json.Unmarshal([]byte(lines[1]), &event); err != nil {
+		t.Fatalf("decode qr event: %v", err)
+	}
+	if event.Event != "qr" || event.URL != first {
+		t.Errorf("event = %+v, want qr for %s", event, first)
+	}
+	if len(event.Lines) == 0 {
+		t.Fatal("qr event has no lines")
+	}
+	if strings.Contains(strings.Join(event.Lines, ""), "\x1b") {
+		t.Error("qr lines contain ANSI escapes; supervisors print them raw")
+	}
+	if !strings.Contains(lines[0], `"event":"login"`) {
+		t.Errorf("first line = %q, want login", lines[0])
+	}
+	if !strings.Contains(lines[3], `"event":"qr"`) {
+		t.Errorf("fourth line = %q, want qr", lines[3])
+	}
+}
+
+func TestEmitterSkipsQRWhenDisabled(t *testing.T) {
+	var buf bytes.Buffer
+	out := newEmitter(&buf, false)
+
+	out.notifyAuthURL("https://login.tailscale.com/a/one")
+
+	if strings.Contains(buf.String(), `"event":"qr"`) {
+		t.Errorf("stdout = %q, want no qr event", buf.String())
 	}
 }

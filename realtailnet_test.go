@@ -110,7 +110,7 @@ func TestRealTailnet(t *testing.T) {
 	var out bytes.Buffer
 	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
 	defer servers.shutdown()
-	if err := servers.serve(server, cfg, status, handler, newEmitter(&out)); err != nil {
+	if err := servers.serve(server, cfg, status, handler, newEmitter(&out, false)); err != nil {
 		t.Fatalf("serve: %v", err)
 	}
 

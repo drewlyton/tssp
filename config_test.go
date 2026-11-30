@@ -36,6 +36,9 @@ func TestParseConfigMinimalDefaults(t *testing.T) {
 	if cfg.Identity != nil {
 		t.Errorf("Identity = %#v, want nil", cfg.Identity)
 	}
+	if cfg.QR {
+		t.Error("QR = true, want false by default")
+	}
 	if got, want := cfg.NodeDir(), "/state/"+defaultHostname; got != want {
 		t.Errorf("NodeDir() = %q, want %q", got, want)
 	}
@@ -51,6 +54,7 @@ func TestParseConfigFull(t *testing.T) {
 		"https":"on",
 		"backend_addr":"127.0.0.1:4000",
 		"ephemeral":false,
+		"qr":true,
 		"identity":{
 			"login_header":"Tailscale-User-Login",
 			"name_header":"Tailscale-User-Name",
@@ -85,6 +89,9 @@ func TestParseConfigFull(t *testing.T) {
 	}
 	if cfg.EphemeralNode() {
 		t.Error("EphemeralNode() = true, want false")
+	}
+	if !cfg.QR {
+		t.Error("QR = false, want true")
 	}
 	if got, want := cfg.NodeDir(), "/app/data/tailscale/preview-app"; got != want {
 		t.Errorf("NodeDir() = %q, want %q", got, want)
@@ -258,40 +265,35 @@ func TestSanitizeHostnameLimitsLabelLength(t *testing.T) {
 	}
 }
 
-func TestResolveAuthKeyPrecedence(t *testing.T) {
+func TestApplyAuthKeyPrecedence(t *testing.T) {
 	env := func(values map[string]string) func(string) string {
 		return func(name string) string { return values[name] }
 	}
 
 	cfg := Config{AuthKey: "from-config"}
-	if err := resolveAuthKey(&cfg, env(map[string]string{"TS_AUTHKEY": "from-env"})); err != nil {
-		t.Fatalf("resolveAuthKey: %v", err)
-	}
+	applyAuthKey(&cfg, env(map[string]string{"TS_AUTHKEY": "from-env"}))
 	if cfg.AuthKey != "from-config" {
 		t.Errorf("AuthKey = %q, want the config value", cfg.AuthKey)
 	}
 
 	cfg = Config{}
-	if err := resolveAuthKey(&cfg, env(map[string]string{"TS_AUTHKEY": "from-env"})); err != nil {
-		t.Fatalf("resolveAuthKey: %v", err)
-	}
+	applyAuthKey(&cfg, env(map[string]string{"TS_AUTHKEY": "from-env"}))
 	if cfg.AuthKey != "from-env" {
 		t.Errorf("AuthKey = %q, want TS_AUTHKEY", cfg.AuthKey)
 	}
 
 	cfg = Config{}
-	if err := resolveAuthKey(&cfg, env(map[string]string{"TS_AUTH_KEY": "from-legacy-env"})); err != nil {
-		t.Fatalf("resolveAuthKey: %v", err)
-	}
+	applyAuthKey(&cfg, env(map[string]string{"TS_AUTH_KEY": "from-legacy-env"}))
 	if cfg.AuthKey != "from-legacy-env" {
 		t.Errorf("AuthKey = %q, want TS_AUTH_KEY", cfg.AuthKey)
 	}
 
+	// No key is not an error: tsnet falls through to interactive login and
+	// tssp publishes the URL as a `login` event.
 	cfg = Config{}
-	if err := resolveAuthKey(&cfg, env(nil)); err == nil {
-		t.Fatal("resolveAuthKey without a key succeeded, want error")
-	} else if !strings.Contains(err.Error(), "auth_key is required") {
-		t.Errorf("error = %q", err)
+	applyAuthKey(&cfg, env(nil))
+	if cfg.AuthKey != "" {
+		t.Errorf("AuthKey = %q, want empty for interactive login", cfg.AuthKey)
 	}
 }
 
