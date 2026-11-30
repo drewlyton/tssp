@@ -21,6 +21,17 @@ CGO_ENABLED=0 go build -trimpath -o tssp .
 
 Targets `linux/amd64`. No flags, subcommands, config files, or management API.
 
+## Install
+
+```sh
+go install github.com/drewlyton/tssp@latest
+```
+
+Or download a static `linux/amd64`/`linux/arm64` archive and its checksum from
+the [releases page](https://github.com/drewlyton/tssp/releases). Release
+binaries are built with `CGO_ENABLED=0` and `-tags ts_omit_logtail`, so an
+embedded node does not upload its logs to Tailscale.
+
 ## Subprocess contract
 
 This is the compatibility surface used by supervisors. `stdout` carries only

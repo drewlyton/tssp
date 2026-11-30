@@ -2,7 +2,10 @@ module github.com/drewlyton/tssp
 
 go 1.27.4
 
-require tailscale.com v1.106.1
+require (
+	github.com/mdp/qrterminal/v3 v3.2.1
+	tailscale.com v1.106.1
+)
 
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
@@ -24,7 +27,6 @@ require (
 	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/mdlayher/netlink v1.11.2 // indirect
 	github.com/mdlayher/socket v0.7.0 // indirect
-	github.com/mdp/qrterminal/v3 v3.2.1 // indirect
 	github.com/mitchellh/go-ps v1.0.0 // indirect
 	github.com/pires/go-proxyproto v0.15.0 // indirect
 	github.com/safchain/ethtool v0.7.0 // indirect
