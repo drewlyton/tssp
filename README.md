@@ -147,10 +147,12 @@ Identity injection is opt-in. When `identity.login_header` is set, tssp:
    - `user_id_header` ← decimal `UserProfile.ID`, when non-zero
    - `secret_header` ← `secret`, when both are configured.
 
-A peer with no Tailscale user identity (a tagged client, for example), a `WhoIs`
-failure, or a failed lookup is rejected with `502 Bad Gateway`; the reason is
-logged to stderr. tssp uses `502` rather than `403` for both cases so a client
-treats it as a gateway problem to retry, not an authorization decision to cache.
+A peer with no `UserProfile`, a `WhoIs` failure, or a failed lookup is rejected
+with `502 Bad Gateway`; the reason is logged to stderr. Some control versions
+synthesize a profile for tagged clients (for example `tagged-devices`), and
+tssp injects whatever `WhoIs` returns. tssp uses `502` rather than `403` so a
+client treats it as a gateway problem to retry, not an authorization decision
+to cache.
 
 When `identity` is absent, or has no `login_header`, tssp skips `WhoIs`
 entirely and forwards the request unchanged, including any client-supplied
@@ -235,8 +237,10 @@ TSSP_TEST_TAGS=tag:dev-preview \
 go test -tags tailscale -run TestRealTailnet -v
 ```
 
-Optional variables: `TSSP_TEST_HOSTNAME` and `TSSP_TEST_HTTPS` (`auto`, `on`,
-`off`).
+Optional variables: `TSSP_TEST_HOSTNAME`, `TSSP_TEST_HTTPS` (`auto`, `on`,
+`off`), and `TSSP_TEST_VERBOSE=1` for tsnet debug logs. On a cold HTTPS node the
+first handshake performs the ACME DNS-01 challenge and may be aborted by the
+client; the test retries once the certificate is cached.
 
 ## Scope
 

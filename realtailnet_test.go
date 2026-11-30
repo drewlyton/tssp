@@ -78,6 +78,9 @@ func TestRealTailnet(t *testing.T) {
 	t.Logf("node %q in %s, https=%s, tags=%v", cfg.Hostname, cfg.NodeDir(), cfg.HTTPS, cfg.Tags)
 
 	server := newTailscaleServer(cfg, t.Logf)
+	if os.Getenv("TSSP_TEST_VERBOSE") != "" {
+		server.Logf = t.Logf
+	}
 	defer server.Close()
 	if err := server.Start(); err != nil {
 		t.Fatalf("start tsnet: %v", err)
@@ -132,19 +135,34 @@ func TestRealTailnet(t *testing.T) {
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return server.Dial(ctx, network, net.JoinHostPort(ip.String(), port))
 		},
+		// The transport default is 10s. The first TLS handshake can include
+		// ACME issuance, which is slower than a normal handshake.
+		TLSHandshakeTimeout: 2 * time.Minute,
 	}
 	if event.TLS {
 		transport.TLSClientConfig = &tls.Config{ServerName: dnsName}
 	}
-	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+	// The first HTTPS request can block while tsnet performs the DNS-01
+	// challenge and fetches the certificate. Give it room beyond one handshake.
+	client := &http.Client{Transport: transport, Timeout: 2 * time.Minute}
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, scheme+"://"+dnsName+"/health", nil)
-	if err != nil {
-		t.Fatalf("new request: %v", err)
+	var response *http.Response
+	for attempt := 1; attempt <= 3; attempt++ {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, scheme+"://"+dnsName+"/health", nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		response, err = client.Do(request)
+		if err == nil {
+			break
+		}
+		t.Logf("request attempt %d failed: %v", attempt, err)
+		if attempt < 3 {
+			time.Sleep(2 * time.Second)
+		}
 	}
-	response, err := client.Do(request)
-	if err != nil {
-		t.Fatalf("request through node: %v", err)
+	if response == nil {
+		t.Fatal("request through node failed after 3 attempts")
 	}
 	defer response.Body.Close()
 	body, _ := io.ReadAll(response.Body)
