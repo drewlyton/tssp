@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/types/views"
 )
@@ -174,6 +175,13 @@ func TestControlWarningIsQuietDuringGraceAndDeduped(t *testing.T) {
 	auth := &ipnstate.Status{BackendState: "NeedsLogin", AuthURL: "https://login.tailscale.com/a/x"}
 	if _, warn := controlWarning(auth, start, "", time.Time{}, start.Add(time.Minute)); warn {
 		t.Fatal("warned while an interactive login URL is available")
+	}
+
+	// Running is the poll that immediately precedes serve/bind; warning about
+	// it is a false positive, not a control-plane problem.
+	running := &ipnstate.Status{BackendState: ipn.Running.String()}
+	if _, warn := controlWarning(running, start, "", time.Time{}, start.Add(time.Minute)); warn {
+		t.Fatal("warned while the node was already running")
 	}
 }
 

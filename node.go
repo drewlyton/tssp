@@ -340,7 +340,7 @@ func controlWarning(
 	lastWarn time.Time,
 	now time.Time,
 ) (string, bool) {
-	if status == nil || status.AuthURL != "" {
+	if status == nil || status.AuthURL != "" || status.BackendState == ipn.Running.String() {
 		return "", false
 	}
 	if now.Sub(startedAt) < controlWarningGrace {
