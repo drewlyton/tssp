@@ -239,6 +239,10 @@ tags:  tag:dev-preview
 | `--authkey-file path` | Read the key from a file, keeping it out of argv. |
 | `--control-url url` | Non-default coordination server. |
 
+`TSSP_VERBOSE=1` brings back the per-connection TLS handshake diagnostics tssp
+drops by default. A port scanner or a client that gives up mid-handshake
+produces them on a healthy node, so they are not a failure signal.
+
 With no auth key, the CLI prints a login URL and waits. With a key it registers
 silently. `Ctrl-C` or closing stdin shuts down cleanly.
 

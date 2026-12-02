@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -277,6 +279,7 @@ func (h *httpServers) start(listener net.Listener, handler http.Handler) {
 		// No WriteTimeout: it would cut long SSE and websocket streams.
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
+		ErrorLog:          serverErrorLog(h.logf),
 	}
 	h.servers = append(h.servers, httpServer)
 
@@ -289,6 +292,39 @@ func (h *httpServers) start(listener net.Listener, handler http.Handler) {
 			}
 		}
 	}()
+}
+
+// tlsHandshakeErrorPrefix is the standard library's per-connection TLS
+// diagnostic. Without an ErrorLog, http.Server writes it to the process's
+// default logger, which is stderr, where an operator reads it as a failure.
+const tlsHandshakeErrorPrefix = "http: TLS handshake error"
+
+// serverErrorLog routes the standard library's connection diagnostics through
+// logf, dropping TLS handshake noise. A port scanner, or a client that gives up
+// mid-handshake, produces that line on a perfectly healthy node.
+func serverErrorLog(logf logger) *log.Logger {
+	return log.New(serverErrorWriter{logf: logf}, "", 0)
+}
+
+type serverErrorWriter struct{ logf logger }
+
+func (w serverErrorWriter) Write(p []byte) (int, error) {
+	line := strings.TrimRight(string(p), "\n")
+	if !verboseLogs() && strings.HasPrefix(line, tlsHandshakeErrorPrefix) {
+		return len(p), nil
+	}
+	w.logf("tssp: %s", line)
+	return len(p), nil
+}
+
+// verboseLogs reports whether TSSP_VERBOSE asks for the diagnostics tssp keeps
+// out of the way by default. tsnet's own debug logging has its own knob.
+func verboseLogs() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("TSSP_VERBOSE"))) {
+	case "1", "true", "yes":
+		return true
+	}
+	return false
 }
 
 func (h *httpServers) shutdown() {

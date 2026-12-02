@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -402,5 +403,35 @@ func TestConnectErrorExplainsARejectedKey(t *testing.T) {
 	}
 	if !strings.Contains(other.Error(), "tailnet policy forbids") {
 		t.Errorf("error = %q, want the original message", other)
+	}
+}
+
+func TestServerErrorLogDropsTLSHandshakeNoise(t *testing.T) {
+	var lines []string
+	logf := func(format string, args ...any) {
+		lines = append(lines, fmt.Sprintf(format, args...))
+	}
+
+	// Unset: a scanner or an aborted handshake must not look like a failure.
+	t.Setenv("TSSP_VERBOSE", "")
+	serverErrorLog(logf).Printf("http: TLS handshake error from 1.2.3.4:5678: i/o timeout")
+	if len(lines) != 0 {
+		t.Fatalf("logged %q, want handshake noise dropped", lines)
+	}
+
+	// Anything else from the standard library is a real signal and stays.
+	serverErrorLog(logf).Printf("http: panic serving 100.64.0.2: accept: too many open files")
+	if len(lines) != 1 || !strings.Contains(lines[0], "too many open files") {
+		t.Fatalf("lines = %q, want the non-handshake diagnostic", lines)
+	}
+
+	// TSSP_VERBOSE=1 keeps them for debugging a real handshake problem.
+	t.Setenv("TSSP_VERBOSE", "1")
+	serverErrorLog(logf).Printf("http: TLS handshake error from 1.2.3.4:5678: i/o timeout")
+	if len(lines) != 2 || !strings.Contains(lines[1], "TLS handshake error") {
+		t.Fatalf("lines = %q, want the handshake line when verbose", lines)
+	}
+	if !strings.HasPrefix(lines[1], "tssp: ") {
+		t.Errorf("line = %q, want the stderr prefix", lines[1])
 	}
 }

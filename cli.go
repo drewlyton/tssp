@@ -222,6 +222,7 @@ Flags:
 Environment:
   TS_AUTHKEY            auth key, preferred over TS_AUTH_KEY
   TS_AUTH_KEY           legacy auth key variable
+  TSSP_VERBOSE          log per-connection TLS handshake diagnostics
 
 With no auth key tssp prints a login URL and waits for authorization.
 Tags come from the auth key: create the key with the tag the node should
