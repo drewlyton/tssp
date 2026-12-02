@@ -59,7 +59,7 @@ func TestTCPRelayForwardsBytesBothWays(t *testing.T) {
 
 	fake := &fakeTailnetForTCP{addrs: map[string]net.Listener{}}
 	relay := newTCPRelay(t.Logf)
-	forward := TCPForward{ListenPort: 5432, Backend: echo.Addr().String()}
+	forward := TCPForward{ListenPort: 5432, Target: echo.Addr().String()}
 	if err := relay.serve(fake, []TCPForward{forward}); err != nil {
 		t.Fatalf("serve: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestTCPRelaySurvivesUnreachableBackend(t *testing.T) {
 	relay := newTCPRelay(t.Logf)
 	defer relay.shutdown(time.Second)
 
-	if err := relay.serve(fake, []TCPForward{{ListenPort: 6000, Backend: backend}}); err != nil {
+	if err := relay.serve(fake, []TCPForward{{ListenPort: 6000, Target: backend}}); err != nil {
 		t.Fatalf("serve: %v", err)
 	}
 
@@ -134,8 +134,8 @@ func TestTCPRelayBindsEveryForwardBeforeReporting(t *testing.T) {
 	defer relay.shutdown(time.Second)
 
 	forwards := []TCPForward{
-		{ListenPort: 5432, Backend: "127.0.0.1:5432"},
-		{ListenPort: 6379, Backend: "127.0.0.1:6379"},
+		{ListenPort: 5432, Target: "127.0.0.1:5432"},
+		{ListenPort: 6379, Target: "127.0.0.1:6379"},
 	}
 	if err := relay.serve(fake, forwards); err != nil {
 		t.Fatalf("serve: %v", err)
@@ -179,7 +179,7 @@ func TestParseTCPForwardRejectsBadInput(t *testing.T) {
 }
 
 func TestValidateTCPForwardsReservesHTTPPorts(t *testing.T) {
-	forwards := []TCPForward{{ListenPort: 80, Backend: "127.0.0.1:8080"}}
+	forwards := []TCPForward{{ListenPort: 80, Target: "127.0.0.1:8080"}}
 	if err := validateTCPForwards(forwards, true); err == nil {
 		t.Fatal("validateTCPForwards accepted port 80 alongside an HTTP backend")
 	}
@@ -194,7 +194,7 @@ func TestRunningEventCarriesTCPForwards(t *testing.T) {
 	status.Self = &ipnstate.PeerStatus{DNSName: "db.tailnet.ts.net."}
 
 	event, err := runningEventFor(status, false, []TCPForward{
-		{ListenPort: 5432, Backend: "127.0.0.1:5432"},
+		{ListenPort: 5432, Target: "127.0.0.1:5432"},
 	})
 	if err != nil {
 		t.Fatalf("runningEventFor: %v", err)
@@ -210,7 +210,7 @@ func TestRunningEventCarriesTCPForwards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if !bytes.Contains(encoded, []byte(`"tcp":[{"listen":5432,"backend":"127.0.0.1:5432"}]`)) {
+	if !bytes.Contains(encoded, []byte(`"tcp":[{"listen":5432,"target":"127.0.0.1:5432"}]`)) {
 		t.Errorf("encoded event = %s, want the tcp list", encoded)
 	}
 	// A TCP-only node must not carry an empty url key, which a supervisor

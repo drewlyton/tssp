@@ -12,12 +12,12 @@ client ──▶ <ip>:5432 on the node ──────▶ tssp ────�
 ```
 
 One invocation is one tailnet node. `tssp` binds the tailnet listeners first,
-then reports the real address. Until an HTTP backend answers, requests receive
+then reports the real address. Until the HTTP service answers, requests receive
 `502 Bad Gateway`; that is the readiness signal.
 
 There are two front ends over one core:
 
-- **CLI** (`tssp --backend 3000`) for a person.
+- **CLI** (`tssp --serve 3000`) for a person.
 - **stdin contract** (no arguments) for a supervisor. It is unchanged, so
   existing supervisors keep working byte for byte.
 
@@ -49,16 +49,16 @@ embedded node does not upload its logs to Tailscale.
 
 ```sh
 # expose a local web app on the tailnet
-tssp --backend 3000
+tssp --serve 3000
 
 # name it, tag it, and point it at a specific service
-tssp --backend 127.0.0.1:8080 --hostname myapp --tag tag:myapp
+tssp --serve 127.0.0.1:8080 --hostname myapp --tag tag:myapp
 
 # raw TCP: publish Postgres, relayed byte-for-byte
 tssp --tcp 5432 --hostname mydb
 
 # both, with a different tailnet port
-tssp --backend 3000 --tcp 5433=127.0.0.1:5432
+tssp --serve 3000 --tcp 5433=127.0.0.1:5432
 ```
 
 `tssp --help` lists every flag. The flags produce exactly the same `Config` the
@@ -66,9 +66,9 @@ stdin contract builds, so both front ends share one node implementation.
 
 | Flag | Meaning |
 |---|---|
-| `--backend host:port` | Local HTTP service. A bare port means `127.0.0.1:<port>`. |
+| `--serve host:port` | Local HTTP service to publish: a web app, API, or anything speaking HTTP. A bare port means `127.0.0.1:<port>`. |
 | `--tcp [port=]host:port` | Publish a raw TCP port, repeatable. A bare port forwards the same port from `127.0.0.1`. |
-| `--hostname name` | Node name; defaults to `tssp-<backend port>`. |
+| `--hostname name` | Node name; defaults to `tssp-<serve port>`. |
 | `--tag tag:name` | Advertise a tag, repeatable. Tags require an auth key. |
 | `--https auto\|on\|off` | Tailscale HTTPS certificates. |
 | `--state-dir path` | Node state; defaults to the per-user config directory. |
@@ -86,8 +86,8 @@ Each `--tcp` bind is relayed byte-for-byte with no protocol parsing, so any TCP
 protocol works: databases, SSH, message queues, game servers. `tssp` does not
 terminate TLS on a raw forward and does not inject identity headers there.
 
-- `:80` and `:443` stay reserved for the HTTP listener when `--backend` is set.
-  Without `--backend`, they are ordinary TCP ports, which is a useful escape
+- `:80` and `:443` stay reserved for the HTTP listener when `--serve` is set.
+  Without `--serve`, they are ordinary TCP ports, which is a useful escape
   hatch: a tailnet whose ACL only grants 80/443 can still reach a raw service.
 
   ```sh
@@ -96,7 +96,7 @@ terminate TLS on a raw forward and does not inject identity headers there.
   ```
 
   Any client-side tool then connects to port 80 on the node.
-- A backend that is not listening drops the connection; the process keeps
+- A target that is not listening drops the connection; the process keeps
   running, because the application is someone else's responsibility.
 - Half-close is preserved, so protocols that shut down one direction still
   finish the other.
@@ -107,7 +107,7 @@ A node directory is locked. A second `tssp` pointed at the same hostname and
 state directory fails cleanly instead of corrupting `tailscaled.state`.
 
 Deployments that need many services can run one `tssp` per service, each with
-its own hostname and state directory. Multiple HTTP backends or path routing
+its own hostname and state directory. Multiple HTTP services or path routing
 are deliberately out of scope; use `tailscale serve` for that.
 
 ## Subprocess contract
@@ -126,7 +126,7 @@ newline-delimited JSON. Human-readable diagnostics go to `stderr`.
   "tags": ["tag:dev-preview"],
   "https": "auto",
   "qr": true,
-  "tcp": [{"listen_port": 5432, "backend": "127.0.0.1:5432"}],
+  "tcp": [{"listen_port": 5432, "target": "127.0.0.1:5432"}],
   "backend_addr": "127.0.0.1:31544",
   "ephemeral": true,
   "identity": {
@@ -152,7 +152,8 @@ Closing stdin, `SIGTERM`, or `SIGINT` requests shutdown.
 | `control_url` | upstream default | For a non-default control plane (for example Headscale). |
 | `tags` | none | Generic, repeatable. The key must be allowed to advertise them. |
 | `https` | `auto` | `auto`, `on`, or `off`. See below. |
-| `backend_addr` | required | `host:port` only, numeric port 1–65535; tssp prepends `http://`. |
+| `backend_addr` | required unless `tcp` is set | Local HTTP service as `host:port`. Numeric port 1–65535; tssp prepends `http://`. Despite the contract name this is any HTTP service, frontend included. |
+| `tcp` | none | Raw TCP forwards: `[{"listen_port": 5432, "target": "127.0.0.1:5432"}]`. |
 | `qr` | `false` | Emit a `qr` event with printable lines alongside `login`. Ebb sets this by default. |
 | `ephemeral` | `true` | An explicit `false` registers a non-ephemeral node. |
 | `identity` | disabled | Optional. Injection is enabled only when `login_header` is set. |
@@ -164,7 +165,7 @@ Unknown fields are ignored for forward compatibility. Invalid values are fatal.
 ```json
 {"event":"login","url":"https://login.tailscale.com/a/..."}
 {"event":"qr","url":"https://login.tailscale.com/a/...","lines":["...","..."]}
-{"event":"running","url":"https://preview-abc.tailnet.ts.net","dns_name":"preview-abc.tailnet.ts.net","ips":["100.x.y.z"],"tls":true,"tags":["tag:dev-preview"],"key_expiry":"2026-...","tcp":[{"listen":5432,"backend":"127.0.0.1:5432"}]}
+{"event":"running","url":"https://preview-abc.tailnet.ts.net","dns_name":"preview-abc.tailnet.ts.net","ips":["100.x.y.z"],"tls":true,"tags":["tag:dev-preview"],"key_expiry":"2026-...","tcp":[{"listen":5432,"target":"127.0.0.1:5432"}]}
 {"event":"error","message":"..."}
 ```
 
@@ -233,7 +234,7 @@ The handler uses `httputil.ReverseProxy` with:
 - `Rewrite` + `SetURL` + `SetXForwarded`, which discards client-supplied
   `Forwarded`/`X-Forwarded-*` and re-adds `X-Forwarded-For/-Host/-Proto`.
   Behind `ListenTLS`, `X-Forwarded-Proto` is `https`.
-- The inbound tailnet `Host` restored on the outbound request, so a backend that
+- The inbound tailnet `Host` restored on the outbound request, so a service that
   cares sees the name the client used.
 - `ReadHeaderTimeout` 10s and `IdleTimeout` 2m. No `WriteTimeout`, so long SSE
   and websocket streams are never cut.
@@ -343,9 +344,9 @@ hostname sanitization, HTTPS planning, login/QR event deduplication, identity
 injection and stripping, SSE flushing, websocket upgrades, `Host` preservation,
 `X-Forwarded-Proto` in both TLS and plain modes, listener bind order, `running`
 only after both binds, listener-death reporting, raw TCP forwarding (byte
-relay, unreachable backend, half-close), the state-directory lock, and the
+relay, unreachable target, half-close), the state-directory lock, and the
 human CLI output. Proxy tests use loopback
-`httptest` backends with an injected fake `WhoIs`; listener tests use in-process
+`httptest` servers with an injected fake `WhoIs`; listener tests use in-process
 loopback listeners.
 
 The real-tailnet smoke test is behind a build tag because it needs a tagged auth
@@ -367,9 +368,9 @@ client; the test retries once the certificate is cached.
 ## Scope
 
 - Proxy only; the target application is someone else's process.
-- One node per process, one HTTP backend, one set of TCP forwards.
+- One node per process, one HTTP service, one set of TCP forwards.
 - HTTP/HTTPS plus raw TCP. No UDP.
-- No path routing or multiple HTTP backends; use `tailscale serve` for that.
+- No path routing or multiple HTTP services; use `tailscale serve` for that.
 - No logout, no management API, no persisted application config.
 - linux and macOS (amd64/arm64), `CGO_ENABLED=0`.
 - No Funnel, so nothing is ever exposed to the public internet.

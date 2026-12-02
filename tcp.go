@@ -14,20 +14,20 @@ import (
 type TCPForward struct {
 	// ListenPort is the port on the tailnet node.
 	ListenPort int `json:"listen_port"`
-	// Backend is the host:port tssp dials over the host network, which is
-	// where a local application listens.
-	Backend string `json:"backend"`
+	// Target is the host:port tssp dials over the host network, which is
+	// where the local service listens.
+	Target string `json:"target"`
 }
 
 // String renders the forward in the same grammar parseTCPForward accepts.
 func (f TCPForward) String() string {
-	return fmt.Sprintf("%d=%s", f.ListenPort, f.Backend)
+	return fmt.Sprintf("%d=%s", f.ListenPort, f.Target)
 }
 
 // tcpForwardEvent is the wire form of a forward in the running event.
 type tcpForwardEvent struct {
-	Listen  int    `json:"listen"`
-	Backend string `json:"backend"`
+	Listen int    `json:"listen"`
+	Target string `json:"target"`
 }
 
 func tcpEvents(forwards []TCPForward) []tcpForwardEvent {
@@ -36,7 +36,7 @@ func tcpEvents(forwards []TCPForward) []tcpForwardEvent {
 	}
 	events := make([]tcpForwardEvent, 0, len(forwards))
 	for _, forward := range forwards {
-		events = append(events, tcpForwardEvent{Listen: forward.ListenPort, Backend: forward.Backend})
+		events = append(events, tcpForwardEvent{Listen: forward.ListenPort, Target: forward.Target})
 	}
 	return events
 }
@@ -63,7 +63,7 @@ func parseTCPForward(raw string) (TCPForward, error) {
 		spec = raw + "=127.0.0.1:" + raw
 	}
 
-	listenText, backend, found := strings.Cut(spec, "=")
+	listenText, target, found := strings.Cut(spec, "=")
 	if !found {
 		return TCPForward{}, fmt.Errorf("tcp forward %q: expected [listen_port=]host:port", raw)
 	}
@@ -73,12 +73,12 @@ func parseTCPForward(raw string) (TCPForward, error) {
 		return TCPForward{}, fmt.Errorf("tcp forward %q: listen port: %w", raw, err)
 	}
 
-	backend = strings.TrimSpace(backend)
-	if err := validateBackendAddr(backend); err != nil {
+	target = strings.TrimSpace(target)
+	if err := validateBackendAddr(target); err != nil {
 		return TCPForward{}, fmt.Errorf("tcp forward %q: %w", raw, err)
 	}
 
-	return TCPForward{ListenPort: listenPort, Backend: backend}, nil
+	return TCPForward{ListenPort: listenPort, Target: target}, nil
 }
 
 func parsePort(raw string) (int, error) {
@@ -121,7 +121,7 @@ func validateTCPForwards(forwards []TCPForward, httpEnabled bool) error {
 }
 
 // normalizeBackendAddr lets a CLI caller write a bare port, which is what
-// "expose my local server" usually means.
+// "serve my local server" usually means.
 func normalizeBackendAddr(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {

@@ -150,7 +150,7 @@ func humanRunning(event runningEvent) string {
 	}
 	if event.DNSName != "" && len(event.TCP) > 0 {
 		for _, forward := range event.TCP {
-			fmt.Fprintf(&b, "tcp:   %s:%d -> %s\n", event.DNSName, forward.Listen, forward.Backend)
+			fmt.Fprintf(&b, "tcp:   %s:%d -> %s\n", event.DNSName, forward.Listen, forward.Target)
 		}
 	}
 	if event.URL == "" && len(event.TCP) == 0 {

@@ -48,7 +48,7 @@ func (r *tcpRelay) serve(server tailnetListener, forwards []TCPForward) error {
 		if err != nil {
 			return fmt.Errorf("listen tcp :%d: %w", forward.ListenPort, err)
 		}
-		r.logf("tssp: forwarding tcp :%d to %s", forward.ListenPort, forward.Backend)
+		r.logf("tssp: forwarding tcp :%d to %s", forward.ListenPort, forward.Target)
 		go r.acceptLoop(listener, forward)
 	}
 	return nil
@@ -79,30 +79,30 @@ func (r *tcpRelay) acceptLoop(listener net.Listener, forward TCPForward) {
 	}
 }
 
-// handle connects the accepted tailnet connection to the backend and relays
-// both directions until they finish. A backend that is not listening yet is a
-// dropped connection rather than a process failure: the app may still be
+// handle connects the accepted tailnet connection to the target and relays
+// both directions until they finish. A target that is not listening yet is a
+// dropped connection rather than a process failure: the service may still be
 // starting, and tssp is not its supervisor.
 func (r *tcpRelay) handle(client net.Conn, forward TCPForward) {
 	defer client.Close()
 
 	dialer := &net.Dialer{Timeout: relayDialTimeout}
-	backend, err := dialer.DialContext(r.ctx, "tcp", forward.Backend)
+	target, err := dialer.DialContext(r.ctx, "tcp", forward.Target)
 	if err != nil {
-		r.logf("tssp: dial %s for :%d: %v", forward.Backend, forward.ListenPort, err)
+		r.logf("tssp: dial %s for :%d: %v", forward.Target, forward.ListenPort, err)
 		return
 	}
-	defer backend.Close()
+	defer target.Close()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		copyAndCloseWrite(backend, client)
+		copyAndCloseWrite(target, client)
 	}()
 	go func() {
 		defer wg.Done()
-		copyAndCloseWrite(client, backend)
+		copyAndCloseWrite(client, target)
 	}()
 	wg.Wait()
 }

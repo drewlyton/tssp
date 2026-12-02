@@ -36,7 +36,7 @@ func defaultStateDir() string {
 // contract one.
 func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 	var (
-		backend                                    string
+		serve                                      string
 		hostname                                   string
 		https                                      string
 		stateDir                                   string
@@ -48,10 +48,10 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 
 	flags := flag.NewFlagSet("tssp", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	flags.StringVar(&backend, "backend", "",
-		"local `host:port` (or bare port) to expose over HTTP")
+	flags.StringVar(&serve, "serve", "",
+		"local `host:port` (or bare port) to serve over HTTP")
 	flags.StringVar(&hostname, "hostname", "",
-		"node name on the tailnet; defaults to the backend host or `tssp`")
+		"node name on the tailnet; defaults to `tssp-<serve port>`")
 	flags.StringVar(&https, "https", httpsAuto, "`auto`, `on`, or `off`")
 	flags.StringVar(&stateDir, "state-dir", "",
 		"node state directory; defaults to a per-user directory")
@@ -87,11 +87,11 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 		return nil, fmt.Errorf("unexpected argument %q\n\n%s", flags.Arg(0), usageText())
 	}
 
-	backend = normalizeBackendAddr(backend)
+	serve = normalizeBackendAddr(serve)
 
 	cfg := Config{
 		StateDir:    strings.TrimSpace(stateDir),
-		BackendAddr: backend,
+		BackendAddr: serve,
 		HTTPS:       https,
 		ControlURL:  controlURL,
 		Tags:        tags,
@@ -108,7 +108,7 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 
 	cfg.Hostname = strings.TrimSpace(hostname)
 	if cfg.Hostname == "" {
-		cfg.Hostname = defaultHostnameFor(backend)
+		cfg.Hostname = defaultHostnameFor(serve)
 	}
 
 	if identity {
@@ -132,13 +132,13 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 	return &cliConfig{Config: parsed, stateDirExplicit: stateDir != ""}, nil
 }
 
-// defaultHostnameFor uses the backend port, which is what a person recognises
+// defaultHostnameFor uses the served port, which is what a person recognises
 // in the admin console ("tssp-3000"), and falls back to the plain default.
-func defaultHostnameFor(backend string) string {
-	if backend == "" {
+func defaultHostnameFor(serve string) string {
+	if serve == "" {
 		return defaultHostname
 	}
-	_, port, err := splitHostPort(backend)
+	_, port, err := splitHostPort(serve)
 	if err != nil {
 		return defaultHostname
 	}
@@ -172,7 +172,7 @@ func readAuthKeyFile(path string) (string, error) {
 }
 
 // defaultIdentityConfig is the generic Tailscale header set. It is the names
-// the upstream tsnet-proxy uses, so a backend built for that works unchanged.
+// the upstream tsnet-proxy uses, so a service built for that works unchanged.
 func defaultIdentityConfig() *IdentityConfig {
 	return &IdentityConfig{
 		LoginHeader:   "Tailscale-User-Login",
@@ -222,13 +222,14 @@ Usage:
   tssp [flags]
 
 Examples:
-  tssp --backend 3000
-  tssp --backend 127.0.0.1:8080 --hostname myapp --tag tag:myapp
+  tssp --serve 3000
+  tssp --serve 127.0.0.1:8080 --hostname myapp --tag tag:myapp
   tssp --tcp 5432 --hostname mydb
-  tssp --backend 3000 --tcp 5432=127.0.0.1:5432
+  tssp --serve 3000 --tcp 5432=127.0.0.1:5432
 
 Flags:
-  --backend host:port   local HTTP service to expose (a bare port means
+  --serve host:port     local HTTP service to serve on the tailnet: a web app,
+                        API, or anything speaking HTTP (a bare port means
                         127.0.0.1:<port>)
   --tcp [port=]host:port
                         publish a raw TCP port, relayed byte-for-byte;

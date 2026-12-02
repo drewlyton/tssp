@@ -25,7 +25,7 @@ func mustParseFlags(t *testing.T, args ...string) *cliConfig {
 }
 
 func TestCLIBarePortBackendExpandsToLoopback(t *testing.T) {
-	cfg := mustParseFlags(t, "--backend", "3000")
+	cfg := mustParseFlags(t, "--serve", "3000")
 
 	if cfg.BackendAddr != "127.0.0.1:3000" {
 		t.Errorf("BackendAddr = %q, want 127.0.0.1:3000", cfg.BackendAddr)
@@ -52,7 +52,7 @@ func TestCLIBarePortBackendExpandsToLoopback(t *testing.T) {
 
 func TestCLIHostnameAndTags(t *testing.T) {
 	cfg := mustParseFlags(t,
-		"--backend", "127.0.0.1:8080",
+		"--serve", "127.0.0.1:8080",
 		"--hostname", "My App",
 		"--tag", "tag:myapp",
 		"--tag", "tag:second",
@@ -92,19 +92,19 @@ func TestCLITCPForwards(t *testing.T) {
 }
 
 func TestCLIStateDirDefaultsAndExpandsHome(t *testing.T) {
-	cfg := mustParseFlags(t, "--backend", "3000")
+	cfg := mustParseFlags(t, "--serve", "3000")
 	// os.UserConfigDir reads the real environment, so assert only that a
 	// default was chosen rather than that it is a specific absolute path.
 	if cfg.StateDir == "" || !strings.HasSuffix(cfg.StateDir, "tssp") {
 		t.Errorf("StateDir = %q, want a per-user tssp directory", cfg.StateDir)
 	}
 
-	cfg = mustParseFlags(t, "--backend", "3000", "--state-dir", "~/nodes")
+	cfg = mustParseFlags(t, "--serve", "3000", "--state-dir", "~/nodes")
 	if want := "/home/ebb/nodes"; cfg.StateDir != want {
 		t.Errorf("StateDir = %q, want %q", cfg.StateDir, want)
 	}
 
-	cfg = mustParseFlags(t, "--backend", "3000", "--state-dir", "/var/lib/tssp")
+	cfg = mustParseFlags(t, "--serve", "3000", "--state-dir", "/var/lib/tssp")
 	if cfg.StateDir != "/var/lib/tssp" {
 		t.Errorf("StateDir = %q", cfg.StateDir)
 	}
@@ -117,14 +117,14 @@ func TestCLIReadsAuthKeyFileAndEnv(t *testing.T) {
 		t.Fatalf("write key: %v", err)
 	}
 
-	cfg := mustParseFlags(t, "--backend", "3000", "--authkey-file", path)
+	cfg := mustParseFlags(t, "--serve", "3000", "--authkey-file", path)
 	if cfg.AuthKey != "tskey-auth-file" {
 		t.Errorf("AuthKey = %q, want the file contents trimmed", cfg.AuthKey)
 	}
 
 	fromEnv, err := parseFlagsForTest(t,
 		map[string]string{"HOME": "/home/ebb", "TS_AUTHKEY": "tskey-auth-env"},
-		"--backend", "3000")
+		"--serve", "3000")
 	if err != nil {
 		t.Fatalf("parseFlags: %v", err)
 	}
@@ -136,7 +136,7 @@ func TestCLIReadsAuthKeyFileAndEnv(t *testing.T) {
 	// overridden by an ambient variable.
 	both, err := parseFlagsForTest(t,
 		map[string]string{"HOME": "/home/ebb", "TS_AUTHKEY": "tskey-auth-env"},
-		"--backend", "3000", "--authkey-file", path)
+		"--serve", "3000", "--authkey-file", path)
 	if err != nil {
 		t.Fatalf("parseFlags: %v", err)
 	}
@@ -152,11 +152,11 @@ func TestCLIRejectsBadInput(t *testing.T) {
 	}{
 		"no listeners":        {args: nil, want: "backend_addr or at least one tcp forward is required"},
 		"unknown flag":        {args: []string{"--nope"}, want: "flag provided but not defined"},
-		"extra argument":      {args: []string{"--backend", "3000", "extra"}, want: "unexpected argument"},
-		"bad backend port":    {args: []string{"--backend", "notaport"}, want: "backend_addr"},
-		"bad https":           {args: []string{"--backend", "3000", "--https", "sometimes"}, want: "https must be"},
+		"extra argument":      {args: []string{"--serve", "3000", "extra"}, want: "unexpected argument"},
+		"bad backend port":    {args: []string{"--serve", "notaport"}, want: "backend_addr"},
+		"bad https":           {args: []string{"--serve", "3000", "--https", "sometimes"}, want: "https must be"},
 		"bad tcp":             {args: []string{"--tcp", "0"}, want: "tcp forward"},
-		"http port clobbered": {args: []string{"--backend", "3000", "--tcp", "80"}, want: "used by the HTTP listener"},
+		"http port clobbered": {args: []string{"--serve", "3000", "--tcp", "80"}, want: "used by the HTTP listener"},
 		"duplicate tcp":       {args: []string{"--tcp", "5432", "--tcp", "5432=127.0.0.1:6000"}, want: "listed twice"},
 	}
 
@@ -186,7 +186,7 @@ func TestCLIHelpAndVersionAreNotErrors(t *testing.T) {
 // the two front ends drift and only one of them gets a feature.
 func TestCLIConfigSurvivesContractRoundTrip(t *testing.T) {
 	cfg := mustParseFlags(t,
-		"--backend", "3000",
+		"--serve", "3000",
 		"--hostname", "demo",
 		"--tag", "tag:demo",
 		"--tcp", "5432",
@@ -229,7 +229,7 @@ func TestHumanOutputNamesTheService(t *testing.T) {
 		Event:   "running",
 		URL:     "https://demo.tailnet.ts.net",
 		DNSName: "demo.tailnet.ts.net",
-		TCP:     []tcpForwardEvent{{Listen: 5432, Backend: "127.0.0.1:5432"}},
+		TCP:     []tcpForwardEvent{{Listen: 5432, Target: "127.0.0.1:5432"}},
 	})
 
 	text := buf.String()
@@ -255,7 +255,7 @@ func TestHumanTCPOnlyRunningHasNoEmptyURL(t *testing.T) {
 	out.write(runningEvent{
 		Event:   "running",
 		DNSName: "db.tailnet.ts.net",
-		TCP:     []tcpForwardEvent{{Listen: 5432, Backend: "127.0.0.1:5432"}},
+		TCP:     []tcpForwardEvent{{Listen: 5432, Target: "127.0.0.1:5432"}},
 	})
 
 	text := buf.String()

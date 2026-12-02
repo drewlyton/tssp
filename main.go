@@ -101,7 +101,7 @@ func runForeground(cfg Config, stdout, stderr io.Writer, logf logger, emitter ..
 		out = emitter[0]
 	}
 
-	logf("tssp: starting hostname=%s backend=%s tcp=%d https=%s auth=%s version=%s",
+	logf("tssp: starting hostname=%s serve=%s tcp=%d https=%s auth=%s version=%s",
 		cfg.Hostname, orNone(cfg.BackendAddr), len(cfg.TCP), cfg.HTTPS, authMode(cfg.AuthKey), version)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -140,7 +140,7 @@ func runMain(stdin io.Reader, stdout, stderr io.Writer) int {
 	applyAuthKey(&cfg, os.Getenv)
 
 	out := newEmitter(stdout, cfg.QR)
-	logf("tssp: starting hostname=%s backend=%s https=%s auth=%s",
+	logf("tssp: starting hostname=%s serve=%s https=%s auth=%s",
 		cfg.Hostname, cfg.BackendAddr, cfg.HTTPS, authMode(cfg.AuthKey))
 
 	ctx, cancel := context.WithCancel(context.Background())
