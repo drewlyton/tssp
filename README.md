@@ -36,7 +36,28 @@ There are two front ends over one core:
 
 ## Install
 
-### Release archive (recommended)
+### One-line install
+
+```sh
+curl -fsSL https://github.com/drewlyton/tssp/releases/latest/download/install.sh | sh
+```
+
+Pin a version or choose a directory:
+
+```sh
+curl -fsSL https://github.com/drewlyton/tssp/releases/latest/download/install.sh \
+  | sh -s -- --version 0.3.1 --dir "$HOME/.local/bin"
+```
+
+The script detects the OS and architecture, downloads the matching archive,
+verifies it against the release `SHA256SUMS`, and installs to `/usr/local/bin`
+when that is writable, otherwise `~/.local/bin`. It needs `curl` (or `wget`),
+`tar`, and `sha256sum` or `shasum`. Use `--dir`, `TSSP_INSTALL_DIR`, or
+`INSTALL_DIR` to choose another directory, and `--help` for the rest.
+
+### Release archive (manual)
+
+
 
 This detects the platform and version, verifies the archive against the
 published checksum, and installs the binary.

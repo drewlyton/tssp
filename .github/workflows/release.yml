@@ -35,6 +35,8 @@ jobs:
             tar -C dist -czf "dist/${name}.tar.gz" "${name}"
             rm -rf "dist/${name}"
           done
+          cp install.sh dist/install.sh
+          chmod 0755 dist/install.sh
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)
 
       - name: Publish release
