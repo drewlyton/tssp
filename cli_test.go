@@ -306,3 +306,32 @@ func TestHumanTCPOnlyRunningHasNoEmptyURL(t *testing.T) {
 }
 
 var randomNamePattern = regexp.MustCompile(`^[a-z]+-[a-z]+-[0-9]{2}$`)
+
+// TestUsageExamplesNameOnlyListedFlags guards the help text itself. An example
+// that names a flag parseFlags rejects sends the reader straight into a usage
+// error, which is exactly how `--tag tag:myapp` outlived the move to
+// auth-key-supplied tags.
+func TestUsageExamplesNameOnlyListedFlags(t *testing.T) {
+	text := usageText()
+
+	listed := map[string]bool{}
+	for _, match := range regexp.MustCompile(`(?m)^  (--[a-z-]+)`).FindAllStringSubmatch(text, -1) {
+		listed[match[1]] = true
+	}
+	if !listed["--serve"] || !listed["--tcp"] {
+		t.Fatalf("parsed the flag list wrong, got %v", listed)
+	}
+
+	flagToken := regexp.MustCompile(`--[a-z-]+`)
+	examples := regexp.MustCompile(`(?m)^  tssp .*$`).FindAllString(text, -1)
+	if len(examples) == 0 {
+		t.Fatal("no usage examples found to check")
+	}
+	for _, example := range examples {
+		for _, flag := range flagToken.FindAllString(example, -1) {
+			if !listed[flag] {
+				t.Errorf("usage example %q names %s, which is not a listed flag", example, flag)
+			}
+		}
+	}
+}

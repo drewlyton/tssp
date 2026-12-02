@@ -196,7 +196,7 @@ Usage:
 
 Examples:
   tssp --serve 3000
-  tssp --serve 127.0.0.1:8080 --hostname myapp --tag tag:myapp
+  tssp --serve 127.0.0.1:8080 --hostname myapp --authkey-file ~/.config/tssp/authkey
   tssp --tcp 5432 --hostname mydb
   tssp --serve 3000 --tcp 5432=127.0.0.1:5432
 
