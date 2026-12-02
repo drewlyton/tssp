@@ -26,8 +26,12 @@ const (
 	shutdownTimeout = 3 * time.Second
 
 	// A node that cannot reach control has no auth URL and never reaches
-	// Running; one diagnosable line beats tsnet's per-retry debug output.
-	controlWarningGrace    = 5 * time.Second
+	// Running, so one diagnosable line beats tsnet's per-retry debug output.
+	//
+	// The grace is generous on purpose: a cold first registration spends time
+	// fetching a netmap that can hold hundreds of peers, and 5s made a healthy
+	// keyed start print a warning that reads exactly like a rejected key.
+	controlWarningGrace    = 30 * time.Second
 	controlWarningInterval = 60 * time.Second
 
 	// The netmap can reach Running before it carries the DNS/HTTPS toggles,
@@ -364,8 +368,10 @@ func scheme(tls bool) string {
 
 // controlWarning names a node that is neither running nor waiting on an
 // interactive login, after a grace period and then at most once a minute (or
-// immediately on a state change), so a control-plane outage is visible in the
-// supervisor log without forwarding every tsnet retry.
+// immediately on a state change), so a slow or failing control connection is
+// visible in the supervisor log without forwarding every tsnet retry. It
+// deliberately does not claim a cause: `Starting` means a registration or
+// netmap fetch is still in progress, which is the normal path for a keyed node.
 func controlWarning(
 	status *ipnstate.Status,
 	startedAt time.Time,
@@ -384,7 +390,7 @@ func controlWarning(
 	}
 
 	return fmt.Sprintf(
-		"tssp: control server unreachable or node not authorized "+
+		"tssp: still connecting to the Tailscale control plane "+
 			"(backend state: %s); retrying",
 		status.BackendState,
 	), true

@@ -155,20 +155,33 @@ func TestControlWarningIsQuietDuringGraceAndDeduped(t *testing.T) {
 	if _, warn := controlWarning(status, start, "", time.Time{}, start.Add(time.Second)); warn {
 		t.Fatal("warned inside the startup grace period")
 	}
+	// A cold registration fetches a netmap that can hold hundreds of peers. A
+	// healthy keyed start spends longer than a few seconds in Starting, and
+	// warning then reads as a rejected key.
+	if _, warn := controlWarning(status, start, "", time.Time{}, start.Add(20*time.Second)); warn {
+		t.Fatal("warned while a cold registration could still be in progress")
+	}
 
-	message, warn := controlWarning(status, start, "", time.Time{}, start.Add(6*time.Second))
+	message, warn := controlWarning(status, start, "", time.Time{}, start.Add(controlWarningGrace+time.Second))
 	if !warn {
 		t.Fatal("did not warn after the grace period")
 	}
-	if !strings.Contains(message, "control server unreachable") ||
+	if !strings.Contains(message, "still connecting") ||
 		!strings.Contains(message, "NeedsLogin") {
 		t.Errorf("message = %q", message)
 	}
+	// The old wording claimed a cause it cannot know, and a successful keyed
+	// start printed it.
+	if strings.Contains(message, "not authorized") ||
+		strings.Contains(message, "control server unreachable") {
+		t.Errorf("message = %q, want no asserted cause", message)
+	}
 
-	if _, warn := controlWarning(status, start, "NeedsLogin", start.Add(6*time.Second), start.Add(20*time.Second)); warn {
+	warnedAt := start.Add(controlWarningGrace + time.Second)
+	if _, warn := controlWarning(status, start, "NeedsLogin", warnedAt, warnedAt.Add(20*time.Second)); warn {
 		t.Fatal("repeated the warning inside the interval")
 	}
-	if _, warn := controlWarning(status, start, "NeedsLogin", start.Add(6*time.Second), start.Add(70*time.Second)); !warn {
+	if _, warn := controlWarning(status, start, "NeedsLogin", warnedAt, warnedAt.Add(70*time.Second)); !warn {
 		t.Fatal("did not repeat the warning after the interval")
 	}
 
