@@ -10,6 +10,8 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+
+	"golang.org/x/term"
 )
 
 const (
@@ -21,6 +23,11 @@ const (
 	// deliberately not 2, because the Go runtime exits 2 on an unrecovered
 	// panic and a crash must stay retryable.
 	exitFatal = 78
+
+	// exitUsage is EX_USAGE, for a CLI invocation a person got wrong. The
+	// supervisor contract never takes this path: it always has flags or a
+	// piped config.
+	exitUsage = 64
 )
 
 // fatalError marks a failure no restart can fix: the configuration is wrong,
@@ -53,12 +60,25 @@ func exitStatusFor(err error) int {
 func main() {
 	// Two front ends, one core: a flag-driven CLI for a person, and the stdin
 	// contract for a supervisor. The flag path is only taken when an argument
-	// is present, so a supervisor that passes nothing (or runs the binary with
-	// an inherited empty argv tail) keeps the stdin contract exactly.
+	// is present, so a supervisor that passes nothing keeps the stdin contract.
 	if len(os.Args) > 1 {
 		os.Exit(runCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 	}
+
+	// No arguments and a terminal is a person, not a supervisor. Blocking on a
+	// JSON line they cannot see would look like a hang; show the flags instead.
+	// A pipe still gets the contract, which is how a supervisor drives tssp.
+	if stdinIsTerminal(os.Stdin) {
+		fmt.Fprint(os.Stderr, usageText())
+		fmt.Fprintln(os.Stderr, "\ntssp: no config on stdin; pass flags to serve an app, or pipe the supervisor contract.")
+		os.Exit(exitUsage)
+	}
+
 	os.Exit(runMain(os.Stdin, os.Stdout, os.Stderr))
+}
+
+func stdinIsTerminal(file *os.File) bool {
+	return term.IsTerminal(int(file.Fd()))
 }
 
 // runCLI is the human path. It resolves flags into the same Config the

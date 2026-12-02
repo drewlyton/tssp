@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -30,8 +31,8 @@ func TestCLIBarePortBackendExpandsToLoopback(t *testing.T) {
 	if cfg.BackendAddr != "127.0.0.1:3000" {
 		t.Errorf("BackendAddr = %q, want 127.0.0.1:3000", cfg.BackendAddr)
 	}
-	if cfg.Hostname != "tssp-3000" {
-		t.Errorf("Hostname = %q, want the port-derived default", cfg.Hostname)
+	if !randomNamePattern.MatchString(cfg.Hostname) {
+		t.Errorf("Hostname = %q, want a generated adjective-noun-NN", cfg.Hostname)
 	}
 	if !cfg.HTTPEnabled() {
 		t.Error("HTTPEnabled() = false, want true")
@@ -50,21 +51,16 @@ func TestCLIBarePortBackendExpandsToLoopback(t *testing.T) {
 	}
 }
 
-func TestCLIHostnameAndTags(t *testing.T) {
+func TestCLIExplicitHostnameWins(t *testing.T) {
 	cfg := mustParseFlags(t,
 		"--serve", "127.0.0.1:8080",
 		"--hostname", "My App",
-		"--tag", "tag:myapp",
-		"--tag", "tag:second",
 		"--https", "on",
 		"--ephemeral=false",
 	)
 
 	if cfg.Hostname != "my-app" {
 		t.Errorf("Hostname = %q, want a sanitized label", cfg.Hostname)
-	}
-	if got := strings.Join(cfg.Tags, ","); got != "tag:myapp,tag:second" {
-		t.Errorf("Tags = %q", got)
 	}
 	if cfg.HTTPS != httpsOn {
 		t.Errorf("HTTPS = %q, want on", cfg.HTTPS)
@@ -99,14 +95,19 @@ func TestCLIStateDirDefaultsAndExpandsHome(t *testing.T) {
 		t.Errorf("StateDir = %q, want a per-user tssp directory", cfg.StateDir)
 	}
 
-	cfg = mustParseFlags(t, "--serve", "3000", "--state-dir", "~/nodes")
-	if want := "/home/ebb/nodes"; cfg.StateDir != want {
-		t.Errorf("StateDir = %q, want %q", cfg.StateDir, want)
+	home := t.TempDir()
+	expanded, err := parseFlagsForTest(t, map[string]string{"HOME": home}, "--serve", "3000", "--state-dir", "~/nodes")
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	if want := filepath.Join(home, "nodes"); expanded.StateDir != want {
+		t.Errorf("StateDir = %q, want %q", expanded.StateDir, want)
 	}
 
-	cfg = mustParseFlags(t, "--serve", "3000", "--state-dir", "/var/lib/tssp")
-	if cfg.StateDir != "/var/lib/tssp" {
-		t.Errorf("StateDir = %q", cfg.StateDir)
+	explicit := t.TempDir()
+	cfg = mustParseFlags(t, "--serve", "3000", "--state-dir", explicit)
+	if cfg.StateDir != explicit {
+		t.Errorf("StateDir = %q, want %q", cfg.StateDir, explicit)
 	}
 }
 
@@ -142,6 +143,44 @@ func TestCLIReadsAuthKeyFileAndEnv(t *testing.T) {
 	}
 	if both.AuthKey != "tskey-auth-file" {
 		t.Errorf("AuthKey = %q, want the file to win", both.AuthKey)
+	}
+}
+
+func TestCLIRandomHostnameIsStablePerApp(t *testing.T) {
+	stateDir := t.TempDir()
+
+	first := mustParseFlags(t, "--serve", "3000", "--state-dir", stateDir)
+	if !randomNamePattern.MatchString(first.Hostname) {
+		t.Fatalf("Hostname = %q, want adjective-noun-NN", first.Hostname)
+	}
+
+	// A restart of the same app reuses the node name, so the URL and cert do
+	// not churn.
+	again := mustParseFlags(t, "--serve", "3000", "--state-dir", stateDir)
+	if again.Hostname != first.Hostname {
+		t.Errorf("Hostname changed across restarts: %q then %q", first.Hostname, again.Hostname)
+	}
+
+	// A different app is a different node, even in the same state directory.
+	other := mustParseFlags(t, "--serve", "3001", "--state-dir", stateDir)
+	if other.Hostname == first.Hostname {
+		t.Errorf("two apps share the name %q", other.Hostname)
+	}
+
+	// The name is remembered, not regenerated from a hash.
+	if _, err := os.Stat(filepath.Join(stateDir, "names", "serve-3000")); err != nil {
+		t.Errorf("name file missing: %v", err)
+	}
+}
+
+func TestCLIExplicitHostnameSkipsTheNameFile(t *testing.T) {
+	stateDir := t.TempDir()
+	cfg := mustParseFlags(t, "--serve", "3000", "--state-dir", stateDir, "--hostname", "picked")
+	if cfg.Hostname != "picked" {
+		t.Errorf("Hostname = %q, want picked", cfg.Hostname)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "names")); !os.IsNotExist(err) {
+		t.Errorf("name directory created for an explicit hostname: %v", err)
 	}
 }
 
@@ -188,7 +227,6 @@ func TestCLIConfigSurvivesContractRoundTrip(t *testing.T) {
 	cfg := mustParseFlags(t,
 		"--serve", "3000",
 		"--hostname", "demo",
-		"--tag", "tag:demo",
 		"--tcp", "5432",
 		"--identity",
 		"--https", "off",
@@ -266,3 +304,5 @@ func TestHumanTCPOnlyRunningHasNoEmptyURL(t *testing.T) {
 		t.Errorf("stdout = %q, want the forwarded port", text)
 	}
 }
+
+var randomNamePattern = regexp.MustCompile(`^[a-z]+-[a-z]+-[0-9]{2}$`)

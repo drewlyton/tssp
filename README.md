@@ -54,8 +54,8 @@ embedded node does not upload its logs to Tailscale.
 # expose a local web app on the tailnet
 tssp --serve 3000
 
-# name it, tag it, and point it at a specific service
-tssp --serve 127.0.0.1:8080 --hostname myapp --tag tag:myapp
+# name it explicitly; otherwise a memorable random name is chosen
+tssp --serve 127.0.0.1:8080 --hostname myapp
 
 # raw TCP: publish Postgres, relayed byte-for-byte
 tssp --tcp 5432 --hostname mydb
@@ -67,12 +67,20 @@ tssp --serve 3000 --tcp 5433=127.0.0.1:5432
 `tssp --help` lists every flag. The flags produce exactly the same `Config` the
 stdin contract builds, so both front ends share one node implementation.
 
+Running `tssp` with no arguments and a terminal prints this usage instead of
+waiting for a config line. The stdin contract is taken whenever stdin is a pipe,
+which is how a supervisor drives it.
+
+Without `--hostname`, the node name is a memorable random one
+(`quiet-lantern-42`). It is written to `<state-dir>/names/<app>` and reused, so
+a restart keeps the same URL and certificate. Changing the listen port is a
+different app and gets a new name; changing where a forward points does not.
+
 | Flag | Meaning |
 |---|---|
 | `--serve host:port` | Local HTTP service to publish: a web app, API, or anything speaking HTTP. A bare port means `127.0.0.1:<port>`. |
 | `--tcp [port=]host:port` | Publish a raw TCP port, repeatable. A bare port forwards the same port from `127.0.0.1`. |
-| `--hostname name` | Node name; defaults to `tssp-<serve port>`. |
-| `--tag tag:name` | Advertise a tag, repeatable. Tags require an auth key. |
+| `--hostname name` | Node name, i.e. the app name. Defaults to `adjective-noun-NN`, remembered per app so a restart keeps the same URL. |
 | `--https auto\|on\|off` | Tailscale HTTPS certificates. |
 | `--state-dir path` | Node state; defaults to the per-user config directory. |
 | `--ephemeral` | Reap the node when it goes offline. Default `true`. |
@@ -126,7 +134,6 @@ newline-delimited JSON. Human-readable diagnostics go to `stderr`.
   "hostname": "preview-abc",
   "auth_key": "tskey-auth-...",
   "control_url": "",
-  "tags": ["tag:dev-preview"],
   "https": "auto",
   "qr": true,
   "tcp": [{"listen_port": 5432, "target": "127.0.0.1:5432"}],
@@ -150,10 +157,9 @@ Closing stdin, `SIGTERM`, or `SIGINT` requests shutdown.
 | Field | Default | Notes |
 |---|---|---|
 | `state_dir` | required | Node state lives in `<state_dir>/<sanitized-hostname>/tailscaled.state`. |
-| `hostname` | `tssp` | Sanitized to a DNS label. Control may suffix a collision. |
+| `hostname` | `tssp` | Sanitized to a DNS label. Control may suffix a collision. The CLI generates a memorable random name instead. |
 | `auth_key` | `TS_AUTHKEY`, then `TS_AUTH_KEY`, then interactive login | Optional. Never read from argv. Empty starts interactive authorization. |
 | `control_url` | upstream default | For a non-default control plane (for example Headscale). |
-| `tags` | none | Generic, repeatable. The key must be allowed to advertise them. |
 | `https` | `auto` | `auto`, `on`, or `off`. See below. |
 | `backend_addr` | required unless `tcp` is set | Local HTTP service as `host:port`. Numeric port 1–65535; tssp prepends `http://`. Despite the contract name this is any HTTP service, frontend included. |
 | `tcp` | none | Raw TCP forwards: `[{"listen_port": 5432, "target": "127.0.0.1:5432"}]`. |
@@ -192,6 +198,7 @@ Unknown fields are ignored for forward compatibility. Invalid values are fatal.
 | `0` | Clean shutdown. |
 | `1` | Retryable: a listener died after binding, or local setup failed transiently. A merely unreachable control server is retried in-process and does not exit by itself. |
 | `78` | `EX_CONFIG`: fatal, restarting repeats it. |
+| `64` | `EX_USAGE`: a human CLI invocation was wrong. Never used by the contract path. |
 
 `78` is deliberately not `2`, because the Go runtime exits `2` on a panic and a
 crash must stay retryable.
@@ -275,9 +282,12 @@ identity headers.
 - Auth precedence is `auth_key` from config, then the environment. If the state
   directory already holds an enrolled node, the key is ignored unless
   `TSNET_FORCE_LOGIN=1`.
-- Tags are advertised from config. Control may accept or reject them; the key
-  must carry exactly those tags or own them. Interactive login normally
-  produces an untagged node, and tags are fixed at first login.
+- Tags come from the auth key. Create the key in the admin console with the
+  tag the node should carry; a keyed login joins with that tag, and `running`
+  reports the applied list. There is no tag flag and no advertise path, because
+  advertising a tag the key cannot apply silently produces an untagged node.
+  Interactive login produces an untagged node, and tags are fixed at first
+  login.
 - Ephemeral is the default. Control reaps an offline ephemeral node after
   30–60 minutes. A restart with the same state directory and name before then
   reuses the node and URL.
@@ -299,7 +309,6 @@ CGO_ENABLED=0 go build -o tssp .
   "state_dir": "/var/lib/tssp",
   "hostname": "preview-abc",
   "auth_key": "tskey-auth-REPLACE_ME",
-  "tags": ["tag:dev-preview"],
   "https": "auto",
   "backend_addr": "127.0.0.1:31544",
   "identity": {
@@ -359,7 +368,6 @@ available:
 
 ```sh
 TSSP_TEST_AUTHKEY=tskey-auth-... \
-TSSP_TEST_TAGS=tag:dev-preview \
 go test -tags tailscale -run TestRealTailnet -v
 ```
 

@@ -27,9 +27,6 @@ func TestParseConfigMinimalDefaults(t *testing.T) {
 	if cfg.AuthKey != "" || cfg.ControlURL != "" {
 		t.Errorf("AuthKey/ControlURL = %q/%q, want empty", cfg.AuthKey, cfg.ControlURL)
 	}
-	if cfg.Tags == nil || len(cfg.Tags) != 0 {
-		t.Errorf("Tags = %#v, want empty non-nil", cfg.Tags)
-	}
 	if !cfg.EphemeralNode() {
 		t.Error("EphemeralNode() = false, want true by default")
 	}
@@ -50,7 +47,6 @@ func TestParseConfigFull(t *testing.T) {
 		"hostname":"Preview App",
 		"auth_key":"tskey-abc",
 		"control_url":"https://headscale.example.com",
-		"tags":[" tag:dev-preview ","tag:dev-preview","", "tag:other"],
 		"https":"on",
 		"backend_addr":"127.0.0.1:4000",
 		"ephemeral":false,
@@ -77,9 +73,6 @@ func TestParseConfigFull(t *testing.T) {
 	}
 	if cfg.ControlURL != "https://headscale.example.com" {
 		t.Errorf("ControlURL = %q", cfg.ControlURL)
-	}
-	if got, want := cfg.Tags, []string{"tag:dev-preview", "tag:other"}; strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Errorf("Tags = %#v, want %#v", got, want)
 	}
 	if cfg.HTTPS != httpsOn {
 		t.Errorf("HTTPS = %q, want %q", cfg.HTTPS, httpsOn)

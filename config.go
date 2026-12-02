@@ -28,13 +28,12 @@ const (
 // Unknown fields are ignored so a newer supervisor can add fields without
 // breaking an older binary.
 type Config struct {
-	StateDir    string   `json:"state_dir"`
-	Hostname    string   `json:"hostname"`
-	AuthKey     string   `json:"auth_key"`
-	ControlURL  string   `json:"control_url"`
-	Tags        []string `json:"tags"`
-	HTTPS       string   `json:"https"`
-	BackendAddr string   `json:"backend_addr"`
+	StateDir    string `json:"state_dir"`
+	Hostname    string `json:"hostname"`
+	AuthKey     string `json:"auth_key"`
+	ControlURL  string `json:"control_url"`
+	HTTPS       string `json:"https"`
+	BackendAddr string `json:"backend_addr"`
 
 	// QR asks tssp to emit a `qr` event alongside `login`, matching ebb's
 	// existing gateway contract. It has no effect without an auth URL.
@@ -132,8 +131,6 @@ func parseConfig(data []byte) (Config, error) {
 	}
 	cfg.HTTPS = mode
 
-	cfg.Tags = normalizeTags(cfg.Tags)
-
 	identity, err := parseIdentity(cfg.Identity)
 	if err != nil {
 		return Config{}, err
@@ -189,23 +186,6 @@ func parseHTTPSMode(raw string) (string, error) {
 	default:
 		return "", fmt.Errorf("config: https must be auto, on, or off, got %q", raw)
 	}
-}
-
-func normalizeTags(tags []string) []string {
-	normalized := make([]string, 0, len(tags))
-	seen := make(map[string]struct{}, len(tags))
-	for _, tag := range tags {
-		tag = strings.TrimSpace(tag)
-		if tag == "" {
-			continue
-		}
-		if _, ok := seen[tag]; ok {
-			continue
-		}
-		seen[tag] = struct{}{}
-		normalized = append(normalized, tag)
-	}
-	return normalized
 }
 
 func parseIdentity(raw *IdentityConfig) (*IdentityConfig, error) {

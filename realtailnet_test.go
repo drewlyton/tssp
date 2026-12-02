@@ -49,7 +49,6 @@ func TestRealTailnet(t *testing.T) {
 		"state_dir":    t.TempDir(),
 		"hostname":     hostname,
 		"auth_key":     authKey,
-		"tags":         splitTags(os.Getenv("TSSP_TEST_TAGS")),
 		"https":        httpsMode,
 		"backend_addr": "127.0.0.1:1", // replaced below once the backend is up
 	})
@@ -75,7 +74,7 @@ func TestRealTailnet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseConfig: %v", err)
 	}
-	t.Logf("node %q in %s, https=%s, tags=%v", cfg.Hostname, cfg.NodeDir(), cfg.HTTPS, cfg.Tags)
+	t.Logf("node %q in %s, https=%s", cfg.Hostname, cfg.NodeDir(), cfg.HTTPS)
 
 	server := newTailscaleServer(cfg, t.Logf)
 	if os.Getenv("TSSP_TEST_VERBOSE") != "" {
@@ -207,16 +206,6 @@ func TestRealTailnet(t *testing.T) {
 			t.Errorf("Location = %q, want %q", redirectResponse.Header.Get("Location"), want)
 		}
 	}
-}
-
-func splitTags(raw string) []string {
-	var tags []string
-	for _, tag := range strings.Split(raw, ",") {
-		if tag = strings.TrimSpace(tag); tag != "" {
-			tags = append(tags, tag)
-		}
-	}
-	return tags
 }
 
 func parseBackend(raw string) (*url.URL, error) {

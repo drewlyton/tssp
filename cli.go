@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,7 +39,6 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 		hostname                                   string
 		https                                      string
 		stateDir                                   string
-		tags                                       tagList
 		forwards                                   forwardList
 		identity, ephemeral, printURL, showVersion bool
 		controlURL, authKeyFile                    string
@@ -55,7 +53,6 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 	flags.StringVar(&https, "https", httpsAuto, "`auto`, `on`, or `off`")
 	flags.StringVar(&stateDir, "state-dir", "",
 		"node state directory; defaults to a per-user directory")
-	flags.Var(&tags, "tag", "advertise a tag, e.g. `tag:myapp` (repeatable)")
 	flags.Var(&forwards, "tcp", "forward `[port=]host:port` over raw TCP (repeatable)")
 	flags.BoolVar(&identity, "identity", false,
 		"inject Tailscale-User-* identity headers from WhoIs")
@@ -94,7 +91,6 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 		BackendAddr: serve,
 		HTTPS:       https,
 		ControlURL:  controlURL,
-		Tags:        tags,
 		TCP:         forwards,
 	}
 	cfg.Ephemeral = &ephemeral
@@ -106,10 +102,11 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 		cfg.StateDir = expandHome(cfg.StateDir, getenv)
 	}
 
-	cfg.Hostname = strings.TrimSpace(hostname)
-	if cfg.Hostname == "" {
-		cfg.Hostname = defaultHostnameFor(serve)
+	name, err := stableHostname(cfg.StateDir, hostname, appKey(serve, forwards))
+	if err != nil {
+		return nil, err
 	}
+	cfg.Hostname = name
 
 	if identity {
 		cfg.Identity = defaultIdentityConfig()
@@ -130,19 +127,6 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 	}
 
 	return &cliConfig{Config: parsed, stateDirExplicit: stateDir != ""}, nil
-}
-
-// defaultHostnameFor uses the served port, which is what a person recognises
-// in the admin console ("tssp-3000"), and falls back to the plain default.
-func defaultHostnameFor(serve string) string {
-	if serve == "" {
-		return defaultHostname
-	}
-	_, port, err := splitHostPort(serve)
-	if err != nil {
-		return defaultHostname
-	}
-	return sanitizeHostname(defaultHostname + "-" + port)
 }
 
 // expandHome accepts `~/...` in a path flag, which is what a person types.
@@ -180,17 +164,6 @@ func defaultIdentityConfig() *IdentityConfig {
 		UserIDHeader:  "Tailscale-User-Id",
 		StripPrefixes: []string{"tailscale-"},
 	}
-}
-
-// tagList and forwardList exist so a repeated flag appends rather than
-// overwrites. flag.Var has no built-in slice support.
-type tagList []string
-
-func (t *tagList) String() string { return strings.Join(*t, ",") }
-
-func (t *tagList) Set(value string) error {
-	*t = append(*t, value)
-	return nil
 }
 
 type forwardList []TCPForward
@@ -235,8 +208,8 @@ Flags:
                         publish a raw TCP port, relayed byte-for-byte;
                         repeatable. A bare port forwards the same port from
                         127.0.0.1
-  --hostname name       node name on the tailnet
-  --tag tag:name        advertise a tag; repeatable. Tags need an auth key.
+  --hostname name       node name on the tailnet (the app name); defaults to
+                        random words plus a number, reused across restarts
   --https auto|on|off   Tailscale HTTPS certificates (default auto)
   --state-dir path      node state directory
   --ephemeral           reap the node when it goes offline (default true)
@@ -251,7 +224,9 @@ Environment:
   TS_AUTH_KEY           legacy auth key variable
 
 With no auth key tssp prints a login URL and waits for authorization.
-A tagged node requires an auth key: tags are fixed at first login.
+Tags come from the auth key: create the key with the tag the node should
+carry. There is no --tag flag, because advertising a tag the key cannot
+apply silently produces an untagged node.
 `
 }
 
@@ -261,10 +236,6 @@ var (
 	errHelp    = errors.New("help requested")
 	errVersion = errors.New("version requested")
 )
-
-func splitHostPort(addr string) (string, string, error) {
-	return net.SplitHostPort(addr)
-}
 
 // mustJSON encodes a Config for the shared validation path. A failure here is a
 // programming error, not user input.

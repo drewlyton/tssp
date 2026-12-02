@@ -43,12 +43,14 @@ type logger = func(format string, args ...any)
 
 func newTailscaleServer(cfg Config, logf logger) *tsnet.Server {
 	server := &tsnet.Server{
-		Dir:           cfg.NodeDir(),
-		Hostname:      cfg.Hostname,
-		AuthKey:       cfg.AuthKey,
-		ControlURL:    cfg.ControlURL,
-		AdvertiseTags: cfg.Tags,
-		Ephemeral:     cfg.EphemeralNode(),
+		Dir:        cfg.NodeDir(),
+		Hostname:   cfg.Hostname,
+		AuthKey:    cfg.AuthKey,
+		ControlURL: cfg.ControlURL,
+		// Tags are a property of the auth key: a key created with a tag joins
+		// the node with that tag. Advertising them here would be a second,
+		// silently failure-prone way to ask for the same thing.
+		Ephemeral: cfg.EphemeralNode(),
 		// UserLogf carries the interactive auth URL and status updates. Logf
 		// is tsnet's verbose backend debug and would drown the supervisor log.
 		UserLogf: logf,

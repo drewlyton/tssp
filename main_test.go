@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 )
@@ -69,5 +70,32 @@ func TestExitCodes(t *testing.T) {
 	// retried, not treated as a bad configuration.
 	if exitFatal == 2 {
 		t.Fatal("fatal exit status is 2, which is the status of an unrecovered panic")
+	}
+}
+
+func TestStdinIsTerminalIsFalseForAPipe(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+
+	if stdinIsTerminal(reader) {
+		t.Error("stdinIsTerminal(pipe) = true, want false")
+	}
+}
+
+func TestStdinIsTerminalIsFalseForDevNull(t *testing.T) {
+	file, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("open %s: %v", os.DevNull, err)
+	}
+	defer file.Close()
+
+	// /dev/null is a character device but not a terminal; a bare tssp with
+	// stdin closed this way must still take the supervisor contract path.
+	if stdinIsTerminal(file) {
+		t.Error("stdinIsTerminal(/dev/null) = true, want false")
 	}
 }
