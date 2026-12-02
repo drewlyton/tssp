@@ -87,6 +87,15 @@ protocol works: databases, SSH, message queues, game servers. `tssp` does not
 terminate TLS on a raw forward and does not inject identity headers there.
 
 - `:80` and `:443` stay reserved for the HTTP listener when `--backend` is set.
+  Without `--backend`, they are ordinary TCP ports, which is a useful escape
+  hatch: a tailnet whose ACL only grants 80/443 can still reach a raw service.
+
+  ```sh
+  # reach Postgres on a tailnet whose ACL only allows :80
+  tssp --tcp 80=127.0.0.1:5432 --hostname mydb
+  ```
+
+  Any client-side tool then connects to port 80 on the node.
 - A backend that is not listening drops the connection; the process keeps
   running, because the application is someone else's responsibility.
 - Half-close is preserved, so protocols that shut down one direction still

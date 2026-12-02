@@ -83,18 +83,19 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	if !cfg.PrintURL {
-		return runForeground(cfg.Config, stdin, stdout, stderr, logf)
+		return runForeground(cfg.Config, stdout, stderr, logf)
 	}
 
 	out := newEmitter(stdout, false)
 	out.human = true
-	return runForeground(cfg.Config, stdin, stdout, stderr, logf, out)
+	return runForeground(cfg.Config, stdout, stderr, logf, out)
 }
 
-// runForeground is the shared lifecycle for the CLI path: it runs the node and
-// turns its result into an exit status, with signals and stdin EOF both
-// meaningful on a terminal.
-func runForeground(cfg Config, stdin io.Reader, stdout, stderr io.Writer, logf logger, emitter ...*emitter) int {
+// runForeground is the lifecycle for the CLI path. Signals are the shutdown
+// request here, not stdin: a CLI is routinely started with stdin closed or
+// redirected from /dev/null (a systemd unit, nohup, a container), and treating
+// that EOF as "shut down now" would make it exit immediately.
+func runForeground(cfg Config, stdout, stderr io.Writer, logf logger, emitter ...*emitter) int {
 	out := newEmitter(stdout, false)
 	if len(emitter) > 0 {
 		out = emitter[0]
@@ -108,13 +109,6 @@ func runForeground(cfg Config, stdin io.Reader, stdout, stderr io.Writer, logf l
 
 	signals, stopSignals := signal.NotifyContext(ctx, syscall.SIGTERM, os.Interrupt)
 	defer stopSignals()
-
-	// The CLI keeps the same shutdown grammar as the supervisor contract:
-	// closing stdin, Ctrl-C, or SIGTERM all stop the node cleanly.
-	go func() {
-		_, _ = io.Copy(io.Discard, stdin)
-		cancel()
-	}()
 
 	if err := run(signals, cfg, out, logf); err != nil {
 		out.error(err.Error())
