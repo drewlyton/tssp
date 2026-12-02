@@ -25,6 +25,9 @@ There are two front ends over one core:
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -o tssp .
+# or, to stamp the version the way releases do:
+CGO_ENABLED=0 go build -trimpath \
+  -ldflags="-X main.version=$(git describe --tags --always)" -o tssp .
 ```
 
 Release binaries target `linux/amd64`, `linux/arm64`, `darwin/amd64`, and
