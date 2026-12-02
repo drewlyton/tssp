@@ -142,19 +142,25 @@ func humanLine(event any) (string, bool) {
 	return "", false
 }
 
-// humanRunning is the one line a person wants: where to reach the service.
+// humanRunning is the one line a person wants: where to reach the service, and
+// what the node joined as. The tags matter here because they come from the auth
+// key, so printing them makes the node's identity self-verifying instead of
+// sending the operator to a second device to look it up.
 func humanRunning(event runningEvent) string {
 	var b strings.Builder
 	if event.URL != "" {
 		b.WriteString("ready: " + event.URL + "\n")
 	}
+	if event.URL == "" && len(event.TCP) == 0 {
+		b.WriteString("ready: " + strings.Join(event.IPs, ", ") + "\n")
+	}
+	if len(event.Tags) > 0 {
+		b.WriteString("tags:  " + strings.Join(event.Tags, ", ") + "\n")
+	}
 	if event.DNSName != "" && len(event.TCP) > 0 {
 		for _, forward := range event.TCP {
 			fmt.Fprintf(&b, "tcp:   %s:%d -> %s\n", event.DNSName, forward.Listen, forward.Target)
 		}
-	}
-	if event.URL == "" && len(event.TCP) == 0 {
-		b.WriteString("ready: " + strings.Join(event.IPs, ", ") + "\n")
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

@@ -335,3 +335,45 @@ func TestUsageExamplesNameOnlyListedFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestHumanOutputShowsAppliedTags(t *testing.T) {
+	var buf bytes.Buffer
+	out := newEmitter(&buf, false)
+	out.human = true
+
+	out.write(runningEvent{
+		Event:   "running",
+		URL:     "https://pale-pebble-40.tailnet.ts.net",
+		DNSName: "pale-pebble-40.tailnet.ts.net",
+		IPs:     []string{"100.64.0.9"},
+		TLS:     true,
+		Tags:    []string{"tag:dev-preview"},
+	})
+
+	text := buf.String()
+	if !strings.Contains(text, "tags:  tag:dev-preview") {
+		t.Errorf("stdout = %q, want the applied tags", text)
+	}
+	if !strings.Contains(text, "ready: https://pale-pebble-40.tailnet.ts.net") {
+		t.Errorf("stdout = %q, want the ready URL", text)
+	}
+}
+
+func TestHumanOutputOmitsTagsWhenUntagged(t *testing.T) {
+	var buf bytes.Buffer
+	out := newEmitter(&buf, false)
+	out.human = true
+
+	// An interactive login produces an untagged node; an empty "tags:" line
+	// would suggest a tagging failure where there is none.
+	out.write(runningEvent{
+		Event:   "running",
+		URL:     "https://quiet-lantern-42.tailnet.ts.net",
+		DNSName: "quiet-lantern-42.tailnet.ts.net",
+		Tags:    []string{},
+	})
+
+	if strings.Contains(buf.String(), "tags:") {
+		t.Errorf("stdout = %q, want no tags line for an untagged node", buf.String())
+	}
+}

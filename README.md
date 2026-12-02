@@ -219,6 +219,14 @@ Without `--hostname`, the node name is a memorable random one
 a restart keeps the same URL and certificate. Changing the listen port is a
 different app and gets a new name; changing where a forward points does not.
 
+A tagged node also prints the tags it joined with, so the auth key that defined
+them can be confirmed from this output rather than from another device:
+
+```text
+ready: https://pale-pebble-40.tailnet.ts.net
+tags:  tag:dev-preview
+```
+
 | Flag | Meaning |
 |---|---|
 | `--serve host:port` | Local HTTP service to publish: a web app, API, or anything speaking HTTP. A bare port means `127.0.0.1:<port>`. |
