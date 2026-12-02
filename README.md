@@ -7,11 +7,19 @@ the application behind it.
 
 ```text
 browser ──▶ <name>.<tailnet>.ts.net ──▶ tssp (tsnet node) ──▶ 127.0.0.1:<port>
+
+client ──▶ <ip>:5432 on the node ──────▶ tssp ──────────────▶ 127.0.0.1:5432
 ```
 
 One invocation is one tailnet node. `tssp` binds the tailnet listeners first,
-then reports the real `*.ts.net` URL on stdout. Until the local application
-answers, requests receive `502 Bad Gateway`; that is the readiness signal.
+then reports the real address. Until an HTTP backend answers, requests receive
+`502 Bad Gateway`; that is the readiness signal.
+
+There are two front ends over one core:
+
+- **CLI** (`tssp --backend 3000`) for a person.
+- **stdin contract** (no arguments) for a supervisor. It is unchanged, so
+  existing supervisors keep working byte for byte.
 
 ## Build
 
@@ -19,7 +27,9 @@ answers, requests receive `502 Bad Gateway`; that is the readiness signal.
 CGO_ENABLED=0 go build -trimpath -o tssp .
 ```
 
-Targets `linux/amd64`. No flags, subcommands, config files, or management API.
+Release binaries target `linux/amd64`, `linux/arm64`, `darwin/amd64`, and
+`darwin/arm64`. `tsnet`'s userspace network stack needs no cgo, so one code
+path serves all four.
 
 ## Install
 
@@ -27,10 +37,69 @@ Targets `linux/amd64`. No flags, subcommands, config files, or management API.
 go install github.com/drewlyton/tssp@latest
 ```
 
-Or download a static `linux/amd64`/`linux/arm64` archive and its checksum from
-the [releases page](https://github.com/drewlyton/tssp/releases). Release
+Or download a static archive for linux or macOS (amd64/arm64) and its checksum
+from the [releases page](https://github.com/drewlyton/tssp/releases). Release
 binaries are built with `CGO_ENABLED=0` and `-tags ts_omit_logtail`, so an
 embedded node does not upload its logs to Tailscale.
+
+> A Linux binary runs on Linux only. On macOS use the `darwin` archive; the
+> Linux build inside Docker also works.
+
+## CLI
+
+```sh
+# expose a local web app on the tailnet
+tssp --backend 3000
+
+# name it, tag it, and point it at a specific service
+tssp --backend 127.0.0.1:8080 --hostname myapp --tag tag:myapp
+
+# raw TCP: publish Postgres, relayed byte-for-byte
+tssp --tcp 5432 --hostname mydb
+
+# both, with a different tailnet port
+tssp --backend 3000 --tcp 5433=127.0.0.1:5432
+```
+
+`tssp --help` lists every flag. The flags produce exactly the same `Config` the
+stdin contract builds, so both front ends share one node implementation.
+
+| Flag | Meaning |
+|---|---|
+| `--backend host:port` | Local HTTP service. A bare port means `127.0.0.1:<port>`. |
+| `--tcp [port=]host:port` | Publish a raw TCP port, repeatable. A bare port forwards the same port from `127.0.0.1`. |
+| `--hostname name` | Node name; defaults to `tssp-<backend port>`. |
+| `--tag tag:name` | Advertise a tag, repeatable. Tags require an auth key. |
+| `--https auto\|on\|off` | Tailscale HTTPS certificates. |
+| `--state-dir path` | Node state; defaults to the per-user config directory. |
+| `--ephemeral` | Reap the node when it goes offline. Default `true`. |
+| `--identity` | Inject `Tailscale-User-*` headers from `WhoIs`. |
+| `--authkey-file path` | Read the key from a file, keeping it out of argv. |
+| `--control-url url` | Non-default coordination server. |
+
+With no auth key, the CLI prints a login URL and waits. With a key it registers
+silently. `Ctrl-C` or closing stdin shuts down cleanly.
+
+### Raw TCP forwarding
+
+Each `--tcp` bind is relayed byte-for-byte with no protocol parsing, so any TCP
+protocol works: databases, SSH, message queues, game servers. `tssp` does not
+terminate TLS on a raw forward and does not inject identity headers there.
+
+- `:80` and `:443` stay reserved for the HTTP listener when `--backend` is set.
+- A backend that is not listening drops the connection; the process keeps
+  running, because the application is someone else's responsibility.
+- Half-close is preserved, so protocols that shut down one direction still
+  finish the other.
+
+### One node, one process
+
+A node directory is locked. A second `tssp` pointed at the same hostname and
+state directory fails cleanly instead of corrupting `tailscaled.state`.
+
+Deployments that need many services can run one `tssp` per service, each with
+its own hostname and state directory. Multiple HTTP backends or path routing
+are deliberately out of scope; use `tailscale serve` for that.
 
 ## Subprocess contract
 
@@ -48,6 +117,7 @@ newline-delimited JSON. Human-readable diagnostics go to `stderr`.
   "tags": ["tag:dev-preview"],
   "https": "auto",
   "qr": true,
+  "tcp": [{"listen_port": 5432, "backend": "127.0.0.1:5432"}],
   "backend_addr": "127.0.0.1:31544",
   "ephemeral": true,
   "identity": {
@@ -85,7 +155,7 @@ Unknown fields are ignored for forward compatibility. Invalid values are fatal.
 ```json
 {"event":"login","url":"https://login.tailscale.com/a/..."}
 {"event":"qr","url":"https://login.tailscale.com/a/...","lines":["...","..."]}
-{"event":"running","url":"https://preview-abc.tailnet.ts.net","dns_name":"preview-abc.tailnet.ts.net","ips":["100.x.y.z"],"tls":true,"tags":["tag:dev-preview"],"key_expiry":"2026-..."}
+{"event":"running","url":"https://preview-abc.tailnet.ts.net","dns_name":"preview-abc.tailnet.ts.net","ips":["100.x.y.z"],"tls":true,"tags":["tag:dev-preview"],"key_expiry":"2026-...","tcp":[{"listen":5432,"backend":"127.0.0.1:5432"}]}
 {"event":"error","message":"..."}
 ```
 
@@ -259,11 +329,13 @@ go test ./...
 go test -race ./...
 ```
 
-The hermetic suite covers config parsing and validation, hostname
-sanitization, HTTPS planning, login/QR event deduplication, identity injection
-and stripping, SSE flushing, websocket upgrades, `Host` preservation,
+The hermetic suite covers config parsing and validation, CLI flag handling,
+hostname sanitization, HTTPS planning, login/QR event deduplication, identity
+injection and stripping, SSE flushing, websocket upgrades, `Host` preservation,
 `X-Forwarded-Proto` in both TLS and plain modes, listener bind order, `running`
-only after both binds, and listener-death reporting. Proxy tests use loopback
+only after both binds, listener-death reporting, raw TCP forwarding (byte
+relay, unreachable backend, half-close), the state-directory lock, and the
+human CLI output. Proxy tests use loopback
 `httptest` backends with an injected fake `WhoIs`; listener tests use in-process
 loopback listeners.
 
@@ -286,10 +358,12 @@ client; the test retries once the certificate is cached.
 ## Scope
 
 - Proxy only; the target application is someone else's process.
-- One node per process.
-- HTTP/HTTPS only. Raw TCP forwarding is future work.
+- One node per process, one HTTP backend, one set of TCP forwards.
+- HTTP/HTTPS plus raw TCP. No UDP.
+- No path routing or multiple HTTP backends; use `tailscale serve` for that.
 - No logout, no management API, no persisted application config.
-- `linux/amd64`, `CGO_ENABLED=0`.
+- linux and macOS (amd64/arm64), `CGO_ENABLED=0`.
+- No Funnel, so nothing is ever exposed to the public internet.
 
 ## License
 

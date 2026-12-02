@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -23,13 +24,16 @@ type qrEvent struct {
 }
 
 type runningEvent struct {
-	Event     string   `json:"event"`
-	URL       string   `json:"url"`
+	Event string `json:"event"`
+	// URL is the HTTP URL, empty for a TCP-only node.
+	URL       string   `json:"url,omitempty"`
 	DNSName   string   `json:"dns_name"`
 	IPs       []string `json:"ips"`
 	TLS       bool     `json:"tls"`
 	Tags      []string `json:"tags"`
 	KeyExpiry string   `json:"key_expiry,omitempty"`
+	// TCP lists the published raw TCP forwards, omitted when there are none.
+	TCP []tcpForwardEvent `json:"tcp,omitempty"`
 }
 
 type errorEvent struct {
@@ -45,9 +49,13 @@ type errorEvent struct {
 type emitter struct {
 	mu     sync.Mutex
 	enc    *json.Encoder
+	out    io.Writer
 	qr     bool
 	logins map[string]struct{}
 	qrs    map[string]struct{}
+	// human switches the output from NDJSON to short lines for a person at a
+	// terminal. The supervisor contract always gets NDJSON.
+	human bool
 }
 
 func newEmitter(w io.Writer, qr bool) *emitter {
@@ -55,6 +63,7 @@ func newEmitter(w io.Writer, qr bool) *emitter {
 	enc.SetEscapeHTML(false)
 	return &emitter{
 		enc:    enc,
+		out:    w,
 		qr:     qr,
 		logins: make(map[string]struct{}),
 		qrs:    make(map[string]struct{}),
@@ -66,6 +75,12 @@ func newEmitter(w io.Writer, qr bool) *emitter {
 func (e *emitter) write(event any) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.human {
+		if line, ok := humanLine(event); ok {
+			_, _ = io.WriteString(e.out, line+"\n")
+			return
+		}
+	}
 	_ = e.enc.Encode(event)
 }
 
@@ -108,4 +123,38 @@ func qrLines(url string) []string {
 		return []string{}
 	}
 	return strings.Split(rendered, "\n")
+}
+
+// humanLine renders the events a person cares about. It returns false for
+// anything unexpected so the caller falls back to the JSON form rather than
+// printing nothing.
+func humanLine(event any) (string, bool) {
+	switch e := event.(type) {
+	case loginEvent:
+		return "Open this URL to authorize the node:\n\n  " + e.URL + "\n", true
+	case qrEvent:
+		return strings.Join(e.Lines, "\n"), true
+	case runningEvent:
+		return humanRunning(e), true
+	case errorEvent:
+		return "error: " + e.Message, true
+	}
+	return "", false
+}
+
+// humanRunning is the one line a person wants: where to reach the service.
+func humanRunning(event runningEvent) string {
+	var b strings.Builder
+	if event.URL != "" {
+		b.WriteString("ready: " + event.URL + "\n")
+	}
+	if event.DNSName != "" && len(event.TCP) > 0 {
+		for _, forward := range event.TCP {
+			fmt.Fprintf(&b, "tcp:   %s:%d -> %s\n", event.DNSName, forward.Listen, forward.Backend)
+		}
+	}
+	if event.URL == "" && len(event.TCP) == 0 {
+		b.WriteString("ready: " + strings.Join(event.IPs, ", ") + "\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
 }

@@ -1,0 +1,268 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func parseFlagsForTest(t *testing.T, env map[string]string, args ...string) (*cliConfig, error) {
+	t.Helper()
+	return parseFlags(args, func(name string) string { return env[name] })
+}
+
+func mustParseFlags(t *testing.T, args ...string) *cliConfig {
+	t.Helper()
+	cfg, err := parseFlagsForTest(t, map[string]string{"HOME": "/home/ebb"}, args...)
+	if err != nil {
+		t.Fatalf("parseFlags(%v): %v", args, err)
+	}
+	return cfg
+}
+
+func TestCLIBarePortBackendExpandsToLoopback(t *testing.T) {
+	cfg := mustParseFlags(t, "--backend", "3000")
+
+	if cfg.BackendAddr != "127.0.0.1:3000" {
+		t.Errorf("BackendAddr = %q, want 127.0.0.1:3000", cfg.BackendAddr)
+	}
+	if cfg.Hostname != "tssp-3000" {
+		t.Errorf("Hostname = %q, want the port-derived default", cfg.Hostname)
+	}
+	if !cfg.HTTPEnabled() {
+		t.Error("HTTPEnabled() = false, want true")
+	}
+	if cfg.HTTPS != httpsAuto {
+		t.Errorf("HTTPS = %q, want auto", cfg.HTTPS)
+	}
+	if !cfg.EphemeralNode() {
+		t.Error("EphemeralNode() = false, want true by default")
+	}
+	if cfg.QR {
+		t.Error("QR = true, want false on the CLI path")
+	}
+	if !cfg.PrintURL {
+		t.Error("PrintURL = false, want true by default")
+	}
+}
+
+func TestCLIHostnameAndTags(t *testing.T) {
+	cfg := mustParseFlags(t,
+		"--backend", "127.0.0.1:8080",
+		"--hostname", "My App",
+		"--tag", "tag:myapp",
+		"--tag", "tag:second",
+		"--https", "on",
+		"--ephemeral=false",
+	)
+
+	if cfg.Hostname != "my-app" {
+		t.Errorf("Hostname = %q, want a sanitized label", cfg.Hostname)
+	}
+	if got := strings.Join(cfg.Tags, ","); got != "tag:myapp,tag:second" {
+		t.Errorf("Tags = %q", got)
+	}
+	if cfg.HTTPS != httpsOn {
+		t.Errorf("HTTPS = %q, want on", cfg.HTTPS)
+	}
+	if cfg.EphemeralNode() {
+		t.Error("EphemeralNode() = true, want false")
+	}
+}
+
+func TestCLITCPForwards(t *testing.T) {
+	cfg := mustParseFlags(t, "--tcp", "5432", "--tcp", "5433=127.0.0.1:5432")
+
+	if len(cfg.TCP) != 2 {
+		t.Fatalf("TCP = %v, want two forwards", cfg.TCP)
+	}
+	if got := cfg.TCP[0].String(); got != "5432=127.0.0.1:5432" {
+		t.Errorf("first forward = %q", got)
+	}
+	if got := cfg.TCP[1].String(); got != "5433=127.0.0.1:5432" {
+		t.Errorf("second forward = %q", got)
+	}
+	if cfg.HTTPEnabled() {
+		t.Error("HTTPEnabled() = true for a TCP-only config")
+	}
+}
+
+func TestCLIStateDirDefaultsAndExpandsHome(t *testing.T) {
+	cfg := mustParseFlags(t, "--backend", "3000")
+	// os.UserConfigDir reads the real environment, so assert only that a
+	// default was chosen rather than that it is a specific absolute path.
+	if cfg.StateDir == "" || !strings.HasSuffix(cfg.StateDir, "tssp") {
+		t.Errorf("StateDir = %q, want a per-user tssp directory", cfg.StateDir)
+	}
+
+	cfg = mustParseFlags(t, "--backend", "3000", "--state-dir", "~/nodes")
+	if want := "/home/ebb/nodes"; cfg.StateDir != want {
+		t.Errorf("StateDir = %q, want %q", cfg.StateDir, want)
+	}
+
+	cfg = mustParseFlags(t, "--backend", "3000", "--state-dir", "/var/lib/tssp")
+	if cfg.StateDir != "/var/lib/tssp" {
+		t.Errorf("StateDir = %q", cfg.StateDir)
+	}
+}
+
+func TestCLIReadsAuthKeyFileAndEnv(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "key")
+	if err := os.WriteFile(path, []byte("tskey-auth-file\n"), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+
+	cfg := mustParseFlags(t, "--backend", "3000", "--authkey-file", path)
+	if cfg.AuthKey != "tskey-auth-file" {
+		t.Errorf("AuthKey = %q, want the file contents trimmed", cfg.AuthKey)
+	}
+
+	fromEnv, err := parseFlagsForTest(t,
+		map[string]string{"HOME": "/home/ebb", "TS_AUTHKEY": "tskey-auth-env"},
+		"--backend", "3000")
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	if fromEnv.AuthKey != "tskey-auth-env" {
+		t.Errorf("AuthKey = %q, want TS_AUTHKEY", fromEnv.AuthKey)
+	}
+
+	// The file wins over the environment, so an explicit flag is not silently
+	// overridden by an ambient variable.
+	both, err := parseFlagsForTest(t,
+		map[string]string{"HOME": "/home/ebb", "TS_AUTHKEY": "tskey-auth-env"},
+		"--backend", "3000", "--authkey-file", path)
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	if both.AuthKey != "tskey-auth-file" {
+		t.Errorf("AuthKey = %q, want the file to win", both.AuthKey)
+	}
+}
+
+func TestCLIRejectsBadInput(t *testing.T) {
+	cases := map[string]struct {
+		args []string
+		want string
+	}{
+		"no listeners":        {args: nil, want: "backend_addr or at least one tcp forward is required"},
+		"unknown flag":        {args: []string{"--nope"}, want: "flag provided but not defined"},
+		"extra argument":      {args: []string{"--backend", "3000", "extra"}, want: "unexpected argument"},
+		"bad backend port":    {args: []string{"--backend", "notaport"}, want: "backend_addr"},
+		"bad https":           {args: []string{"--backend", "3000", "--https", "sometimes"}, want: "https must be"},
+		"bad tcp":             {args: []string{"--tcp", "0"}, want: "tcp forward"},
+		"http port clobbered": {args: []string{"--backend", "3000", "--tcp", "80"}, want: "used by the HTTP listener"},
+		"duplicate tcp":       {args: []string{"--tcp", "5432", "--tcp", "5432=127.0.0.1:6000"}, want: "listed twice"},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := parseFlagsForTest(t, map[string]string{"HOME": "/home/ebb"}, tc.args...)
+			if err == nil {
+				t.Fatalf("parseFlags(%v) succeeded, want error", tc.args)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %q, want it to contain %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCLIHelpAndVersionAreNotErrors(t *testing.T) {
+	if _, err := parseFlagsForTest(t, nil, "--help"); !errors.Is(err, errHelp) {
+		t.Errorf("--help error = %v, want errHelp", err)
+	}
+	if _, err := parseFlagsForTest(t, nil, "--version"); !errors.Is(err, errVersion) {
+		t.Errorf("--version error = %v, want errVersion", err)
+	}
+}
+
+// The CLI and the supervisor contract must produce the same Config shape, or
+// the two front ends drift and only one of them gets a feature.
+func TestCLIConfigSurvivesContractRoundTrip(t *testing.T) {
+	cfg := mustParseFlags(t,
+		"--backend", "3000",
+		"--hostname", "demo",
+		"--tag", "tag:demo",
+		"--tcp", "5432",
+		"--identity",
+		"--https", "off",
+		"--ephemeral=false",
+		"--print-url=false",
+	)
+	if cfg.Identity == nil {
+		t.Fatal("--identity did not enable identity injection")
+	}
+
+	encoded, err := json.Marshal(cfg.Config)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	roundTripped, err := parseConfig(encoded)
+	if err != nil {
+		t.Fatalf("parseConfig: %v", err)
+	}
+
+	if roundTripped.BackendAddr != cfg.BackendAddr ||
+		roundTripped.Hostname != cfg.Hostname ||
+		roundTripped.HTTPS != cfg.HTTPS ||
+		roundTripped.EphemeralNode() != cfg.EphemeralNode() ||
+		roundTripped.PrintURL != cfg.PrintURL ||
+		len(roundTripped.TCP) != len(cfg.TCP) ||
+		roundTripped.Identity == nil {
+		t.Errorf("round trip lost config: %#v -> %#v", cfg.Config, roundTripped)
+	}
+}
+
+func TestHumanOutputNamesTheService(t *testing.T) {
+	var buf bytes.Buffer
+	out := newEmitter(&buf, false)
+	out.human = true
+
+	out.write(loginEvent{Event: "login", URL: "https://login.tailscale.com/a/x"})
+	out.write(runningEvent{
+		Event:   "running",
+		URL:     "https://demo.tailnet.ts.net",
+		DNSName: "demo.tailnet.ts.net",
+		TCP:     []tcpForwardEvent{{Listen: 5432, Backend: "127.0.0.1:5432"}},
+	})
+
+	text := buf.String()
+	if !strings.Contains(text, "https://login.tailscale.com/a/x") {
+		t.Errorf("stdout = %q, want the login URL", text)
+	}
+	if !strings.Contains(text, "ready: https://demo.tailnet.ts.net") {
+		t.Errorf("stdout = %q, want the ready URL", text)
+	}
+	if !strings.Contains(text, "demo.tailnet.ts.net:5432 -> 127.0.0.1:5432") {
+		t.Errorf("stdout = %q, want the forwarded port", text)
+	}
+	if strings.Contains(text, `"event"`) {
+		t.Errorf("stdout = %q, want human lines rather than NDJSON", text)
+	}
+}
+
+func TestHumanTCPOnlyRunningHasNoEmptyURL(t *testing.T) {
+	var buf bytes.Buffer
+	out := newEmitter(&buf, false)
+	out.human = true
+
+	out.write(runningEvent{
+		Event:   "running",
+		DNSName: "db.tailnet.ts.net",
+		TCP:     []tcpForwardEvent{{Listen: 5432, Backend: "127.0.0.1:5432"}},
+	})
+
+	text := buf.String()
+	if strings.Contains(text, "ready: ") {
+		t.Errorf("stdout = %q, want no HTTP URL for a TCP-only node", text)
+	}
+	if !strings.Contains(text, "db.tailnet.ts.net:5432") {
+		t.Errorf("stdout = %q, want the forwarded port", text)
+	}
+}

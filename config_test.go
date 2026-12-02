@@ -151,7 +151,7 @@ func TestParseConfigRejectsInvalidInput(t *testing.T) {
 		},
 		"missing backend": {
 			line: `{"state_dir":"/state"}`,
-			want: "backend_addr is required",
+			want: "backend_addr or at least one tcp forward is required",
 		},
 		"backend without port": {
 			line: `{"state_dir":"/state","backend_addr":"127.0.0.1"}`,

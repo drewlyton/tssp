@@ -22,11 +22,14 @@ jobs:
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
           mkdir -p dist
-          for arch in amd64 arm64; do
-            name="tssp_${version}_linux_${arch}"
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            name="tssp_${version}_${os}_${arch}"
             mkdir -p "dist/${name}"
-            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build \
-              -tags ts_omit_logtail -trimpath -ldflags="-s -w" \
+            CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build \
+              -tags ts_omit_logtail -trimpath \
+              -ldflags="-s -w -X main.version=${version}" \
               -o "dist/${name}/tssp" .
             cp README.md LICENSE "dist/${name}/"
             tar -C dist -czf "dist/${name}.tar.gz" "${name}"

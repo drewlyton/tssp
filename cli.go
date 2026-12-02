@@ -1,0 +1,276 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// cliConfig is the resolved result of flag parsing: a Config plus the few
+// things that only matter to the interactive front end.
+type cliConfig struct {
+	Config
+	// stateDirExplicit records whether the user named a state directory, so a
+	// default can live under the per-user config dir without surprising anyone.
+	stateDirExplicit bool
+}
+
+// defaultStateDir is the per-user location for CLI nodes. The supervisor
+// contract always supplies its own, so this only affects the CLI path.
+func defaultStateDir() string {
+	if dir, err := os.UserConfigDir(); err == nil {
+		return filepath.Join(dir, "tssp")
+	}
+	return filepath.Join(os.TempDir(), "tssp")
+}
+
+// parseFlags turns the human-facing flags into the same Config the stdin
+// contract builds. The CLI is additive: every supervisor field has a flag, and
+// the flags produce a config the rest of the program cannot distinguish from a
+// contract one.
+func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
+	var (
+		backend                                    string
+		hostname                                   string
+		https                                      string
+		stateDir                                   string
+		tags                                       tagList
+		forwards                                   forwardList
+		identity, ephemeral, printURL, showVersion bool
+		controlURL, authKeyFile                    string
+	)
+
+	flags := flag.NewFlagSet("tssp", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.StringVar(&backend, "backend", "",
+		"local `host:port` (or bare port) to expose over HTTP")
+	flags.StringVar(&hostname, "hostname", "",
+		"node name on the tailnet; defaults to the backend host or `tssp`")
+	flags.StringVar(&https, "https", httpsAuto, "`auto`, `on`, or `off`")
+	flags.StringVar(&stateDir, "state-dir", "",
+		"node state directory; defaults to a per-user directory")
+	flags.Var(&tags, "tag", "advertise a tag, e.g. `tag:myapp` (repeatable)")
+	flags.Var(&forwards, "tcp", "forward `[port=]host:port` over raw TCP (repeatable)")
+	flags.BoolVar(&identity, "identity", false,
+		"inject Tailscale-User-* identity headers from WhoIs")
+	flags.BoolVar(&ephemeral, "ephemeral", true,
+		"let control reap the node after it goes offline")
+	flags.StringVar(&controlURL, "control-url", "",
+		"non-default coordination server (for example Headscale)")
+	flags.StringVar(&authKeyFile, "authkey-file", "",
+		"read the auth key from this file instead of TS_AUTHKEY")
+	flags.BoolVar(&printURL, "print-url", true,
+		"print the node URL and published ports to stdout")
+	flags.BoolVar(&showVersion, "version", false, "print the version and exit")
+
+	// flag calls Usage itself on -h, and comments that the caller should not
+	// both print and set this, so the sentinel is the only signal that reaches
+	// runCLI.
+	flags.Usage = func() {}
+
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil, errHelp
+		}
+		return nil, fmt.Errorf("%w\n\n%s", err, usageText())
+	}
+	if showVersion {
+		return nil, errVersion
+	}
+	if flags.NArg() > 0 {
+		return nil, fmt.Errorf("unexpected argument %q\n\n%s", flags.Arg(0), usageText())
+	}
+
+	backend = normalizeBackendAddr(backend)
+
+	cfg := Config{
+		StateDir:    strings.TrimSpace(stateDir),
+		BackendAddr: backend,
+		HTTPS:       https,
+		ControlURL:  controlURL,
+		Tags:        tags,
+		TCP:         forwards,
+	}
+	cfg.Ephemeral = &ephemeral
+	cfg.PrintURL = printURL
+
+	if cfg.StateDir == "" {
+		cfg.StateDir = defaultStateDir()
+	} else {
+		cfg.StateDir = expandHome(cfg.StateDir, getenv)
+	}
+
+	cfg.Hostname = strings.TrimSpace(hostname)
+	if cfg.Hostname == "" {
+		cfg.Hostname = defaultHostnameFor(backend)
+	}
+
+	if identity {
+		cfg.Identity = defaultIdentityConfig()
+	}
+
+	if authKeyFile != "" {
+		key, err := readAuthKeyFile(authKeyFile)
+		if err != nil {
+			return nil, err
+		}
+		cfg.AuthKey = key
+	}
+	applyAuthKey(&cfg, getenv)
+
+	parsed, err := parseConfig(mustJSON(cfg))
+	if err != nil {
+		return nil, err
+	}
+
+	return &cliConfig{Config: parsed, stateDirExplicit: stateDir != ""}, nil
+}
+
+// defaultHostnameFor uses the backend port, which is what a person recognises
+// in the admin console ("tssp-3000"), and falls back to the plain default.
+func defaultHostnameFor(backend string) string {
+	if backend == "" {
+		return defaultHostname
+	}
+	_, port, err := splitHostPort(backend)
+	if err != nil {
+		return defaultHostname
+	}
+	return sanitizeHostname(defaultHostname + "-" + port)
+}
+
+// expandHome accepts `~/...` in a path flag, which is what a person types.
+func expandHome(path string, getenv func(string) string) string {
+	if !strings.HasPrefix(path, "~/") {
+		return path
+	}
+	home := getenv("HOME")
+	if home == "" {
+		return path
+	}
+	return filepath.Join(home, path[2:])
+}
+
+// readAuthKeyFile keeps the key out of argv, where `ps` would expose it. An
+// auth key is required for a tagged node, which is the durable deployment.
+func readAuthKeyFile(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read auth key file: %w", err)
+	}
+	key := strings.TrimSpace(string(data))
+	if key == "" {
+		return "", fmt.Errorf("read auth key file: %s is empty", path)
+	}
+	return key, nil
+}
+
+// defaultIdentityConfig is the generic Tailscale header set. It is the names
+// the upstream tsnet-proxy uses, so a backend built for that works unchanged.
+func defaultIdentityConfig() *IdentityConfig {
+	return &IdentityConfig{
+		LoginHeader:   "Tailscale-User-Login",
+		NameHeader:    "Tailscale-User-Name",
+		UserIDHeader:  "Tailscale-User-Id",
+		StripPrefixes: []string{"tailscale-"},
+	}
+}
+
+// tagList and forwardList exist so a repeated flag appends rather than
+// overwrites. flag.Var has no built-in slice support.
+type tagList []string
+
+func (t *tagList) String() string { return strings.Join(*t, ",") }
+
+func (t *tagList) Set(value string) error {
+	*t = append(*t, value)
+	return nil
+}
+
+type forwardList []TCPForward
+
+func (f *forwardList) String() string {
+	rendered := make([]string, 0, len(*f))
+	for _, forward := range *f {
+		rendered = append(rendered, forward.String())
+	}
+	return strings.Join(rendered, ",")
+}
+
+func (f *forwardList) Set(value string) error {
+	forward, err := parseTCPForward(value)
+	if err != nil {
+		return err
+	}
+	*f = append(*f, forward)
+	return nil
+}
+
+func usageText() string {
+	return `tssp exposes a local service on a Tailscale network as its own node.
+
+With no arguments tssp reads one JSON config line from stdin instead, which is
+the supervisor contract; see README.md and pipe a config in.
+
+Usage:
+  tssp [flags]
+
+Examples:
+  tssp --backend 3000
+  tssp --backend 127.0.0.1:8080 --hostname myapp --tag tag:myapp
+  tssp --tcp 5432 --hostname mydb
+  tssp --backend 3000 --tcp 5432=127.0.0.1:5432
+
+Flags:
+  --backend host:port   local HTTP service to expose (a bare port means
+                        127.0.0.1:<port>)
+  --tcp [port=]host:port
+                        publish a raw TCP port, relayed byte-for-byte;
+                        repeatable. A bare port forwards the same port from
+                        127.0.0.1
+  --hostname name       node name on the tailnet
+  --tag tag:name        advertise a tag; repeatable. Tags need an auth key.
+  --https auto|on|off   Tailscale HTTPS certificates (default auto)
+  --state-dir path      node state directory
+  --ephemeral           reap the node when it goes offline (default true)
+  --identity            inject Tailscale-User-* headers from WhoIs
+  --authkey-file path   read the auth key from a file (or set TS_AUTHKEY)
+  --control-url url     non-default coordination server
+  --print-url           print the node URL and ports (default true)
+  --version             print the version and exit
+
+Environment:
+  TS_AUTHKEY            auth key, preferred over TS_AUTH_KEY
+  TS_AUTH_KEY           legacy auth key variable
+
+With no auth key tssp prints a login URL and waits for authorization.
+A tagged node requires an auth key: tags are fixed at first login.
+`
+}
+
+// errHelp and errVersion are sentinel results of parseFlags: they are requests
+// to print something, not failures.
+var (
+	errHelp    = errors.New("help requested")
+	errVersion = errors.New("version requested")
+)
+
+func splitHostPort(addr string) (string, string, error) {
+	return net.SplitHostPort(addr)
+}
+
+// mustJSON encodes a Config for the shared validation path. A failure here is a
+// programming error, not user input.
+func mustJSON(cfg Config) []byte {
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		panic(err)
+	}
+	return data
+}

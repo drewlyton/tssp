@@ -51,7 +51,85 @@ func exitStatusFor(err error) int {
 }
 
 func main() {
+	// Two front ends, one core: a flag-driven CLI for a person, and the stdin
+	// contract for a supervisor. The flag path is only taken when an argument
+	// is present, so a supervisor that passes nothing (or runs the binary with
+	// an inherited empty argv tail) keeps the stdin contract exactly.
+	if len(os.Args) > 1 {
+		os.Exit(runCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+	}
 	os.Exit(runMain(os.Stdin, os.Stdout, os.Stderr))
+}
+
+// runCLI is the human path. It resolves flags into the same Config the
+// supervisor contract builds, then runs the identical node code.
+func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	logf := func(format string, args ...any) {
+		fmt.Fprintf(stderr, format+"\n", args...)
+	}
+
+	cfg, err := parseFlags(args, os.Getenv)
+	if err != nil {
+		switch {
+		case errors.Is(err, errHelp):
+			fmt.Fprint(stdout, usageText())
+			return 0
+		case errors.Is(err, errVersion):
+			fmt.Fprintf(stdout, "tssp %s\n", version)
+			return 0
+		}
+		fmt.Fprintf(stderr, "tssp: %v\n", err)
+		return exitFatal
+	}
+
+	if !cfg.PrintURL {
+		return runForeground(cfg.Config, stdin, stdout, stderr, logf)
+	}
+
+	out := newEmitter(stdout, false)
+	out.human = true
+	return runForeground(cfg.Config, stdin, stdout, stderr, logf, out)
+}
+
+// runForeground is the shared lifecycle for the CLI path: it runs the node and
+// turns its result into an exit status, with signals and stdin EOF both
+// meaningful on a terminal.
+func runForeground(cfg Config, stdin io.Reader, stdout, stderr io.Writer, logf logger, emitter ...*emitter) int {
+	out := newEmitter(stdout, false)
+	if len(emitter) > 0 {
+		out = emitter[0]
+	}
+
+	logf("tssp: starting hostname=%s backend=%s tcp=%d https=%s auth=%s version=%s",
+		cfg.Hostname, orNone(cfg.BackendAddr), len(cfg.TCP), cfg.HTTPS, authMode(cfg.AuthKey), version)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	signals, stopSignals := signal.NotifyContext(ctx, syscall.SIGTERM, os.Interrupt)
+	defer stopSignals()
+
+	// The CLI keeps the same shutdown grammar as the supervisor contract:
+	// closing stdin, Ctrl-C, or SIGTERM all stop the node cleanly.
+	go func() {
+		_, _ = io.Copy(io.Discard, stdin)
+		cancel()
+	}()
+
+	if err := run(signals, cfg, out, logf); err != nil {
+		out.error(err.Error())
+		logf("tssp: %v", err)
+		return exitStatusFor(err)
+	}
+	return 0
+}
+
+// orNone keeps a TCP-only start line readable.
+func orNone(value string) string {
+	if value == "" {
+		return "none"
+	}
+	return value
 }
 
 func runMain(stdin io.Reader, stdout, stderr io.Writer) int {

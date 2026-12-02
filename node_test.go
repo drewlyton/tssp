@@ -49,7 +49,7 @@ func TestRunningEventForTaggedNode(t *testing.T) {
 		},
 	}
 
-	event, err := runningEventFor(status, true)
+	event, err := runningEventFor(status, true, nil)
 	if err != nil {
 		t.Fatalf("runningEventFor: %v", err)
 	}
@@ -92,7 +92,7 @@ func TestRunningEventForUntaggedNodeCarriesExpiry(t *testing.T) {
 		},
 	}
 
-	event, err := runningEventFor(status, false)
+	event, err := runningEventFor(status, false, nil)
 	if err != nil {
 		t.Fatalf("runningEventFor: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestRunningEventFallsBackToTailnetIP(t *testing.T) {
 		Self:         &ipnstate.PeerStatus{},
 	}
 
-	event, err := runningEventFor(status, false)
+	event, err := runningEventFor(status, false, nil)
 	if err != nil {
 		t.Fatalf("runningEventFor: %v", err)
 	}
@@ -131,19 +131,19 @@ func TestRunningEventRejectsTLSWithoutDNSName(t *testing.T) {
 		Self:         &ipnstate.PeerStatus{},
 	}
 
-	if _, err := runningEventFor(status, true); err == nil {
+	if _, err := runningEventFor(status, true, nil); err == nil {
 		t.Fatal("runningEventFor with TLS and no DNS name succeeded, want error")
 	}
 }
 
 func TestRunningEventRequiresSelfNode(t *testing.T) {
-	if _, err := runningEventFor(nil, true); err == nil {
+	if _, err := runningEventFor(nil, true, nil); err == nil {
 		t.Fatal("runningEventFor(nil) succeeded, want error")
 	}
-	if _, err := runningEventFor(&ipnstate.Status{}, true); err == nil {
+	if _, err := runningEventFor(&ipnstate.Status{}, true, nil); err == nil {
 		t.Fatal("runningEventFor without Self succeeded, want error")
 	}
-	if _, err := runningEventFor(&ipnstate.Status{Self: &ipnstate.PeerStatus{}}, true); err == nil {
+	if _, err := runningEventFor(&ipnstate.Status{Self: &ipnstate.PeerStatus{}}, true, nil); err == nil {
 		t.Fatal("runningEventFor without a name or IP succeeded, want error")
 	}
 }
@@ -241,7 +241,11 @@ func TestServeBindsHTTPSAndRedirectBeforeRunning(t *testing.T) {
 	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
 	defer servers.shutdown()
 
-	err := servers.serve(fake, Config{HTTPS: httpsAuto}, status, http.NotFoundHandler(), newEmitter(&out, false))
+	relay := newTCPRelay(t.Logf)
+	defer relay.shutdown(time.Second)
+	cfg := Config{HTTPS: httpsAuto, BackendAddr: "127.0.0.1:4000"}
+
+	err := bindAndReport(fake, servers, relay, cfg, status, http.NotFoundHandler(), newEmitter(&out, false))
 	if err != nil {
 		t.Fatalf("serve: %v", err)
 	}
@@ -266,7 +270,11 @@ func TestServeUsesPlainHTTPWhenTLSIsOff(t *testing.T) {
 	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
 	defer servers.shutdown()
 
-	if err := servers.serve(fake, Config{HTTPS: httpsOff}, status, http.NotFoundHandler(), newEmitter(&out, false)); err != nil {
+	relay := newTCPRelay(t.Logf)
+	defer relay.shutdown(time.Second)
+	cfg := Config{HTTPS: httpsOff, BackendAddr: "127.0.0.1:4000"}
+
+	if err := bindAndReport(fake, servers, relay, cfg, status, http.NotFoundHandler(), newEmitter(&out, false)); err != nil {
 		t.Fatalf("serve: %v", err)
 	}
 
@@ -285,7 +293,11 @@ func TestServeHTTPSOnWithoutTLSIsFatalAndBindsNothing(t *testing.T) {
 	status.Self = &ipnstate.PeerStatus{DNSName: "preview.tailnet.ts.net."}
 
 	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
-	err := servers.serve(fake, Config{HTTPS: httpsOn}, status, http.NotFoundHandler(), newEmitter(io.Discard, false))
+	relay := newTCPRelay(t.Logf)
+	defer relay.shutdown(time.Second)
+	cfg := Config{HTTPS: httpsOn, BackendAddr: "127.0.0.1:4000"}
+
+	err := bindAndReport(fake, servers, relay, cfg, status, http.NotFoundHandler(), newEmitter(io.Discard, false))
 	if err == nil {
 		t.Fatal("serve succeeded, want a fatal HTTPS error")
 	}
@@ -304,7 +316,11 @@ func TestServeBindFailureIsRetryableAndReportsNoRunning(t *testing.T) {
 	var out bytes.Buffer
 
 	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
-	err := servers.serve(fake, Config{HTTPS: httpsAuto}, status, http.NotFoundHandler(), newEmitter(&out, false))
+	relay := newTCPRelay(t.Logf)
+	defer relay.shutdown(time.Second)
+	cfg := Config{HTTPS: httpsAuto, BackendAddr: "127.0.0.1:4000"}
+
+	err := bindAndReport(fake, servers, relay, cfg, status, http.NotFoundHandler(), newEmitter(&out, false))
 	if err == nil {
 		t.Fatal("serve succeeded, want a bind error")
 	}

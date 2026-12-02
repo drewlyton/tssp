@@ -36,8 +36,11 @@ jobs:
       - name: Compile real-tailnet test
         run: go test -tags tailscale -run '^$' ./...
 
-      - name: Static linux/amd64 build
+      - name: Static release builds
         run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
-            -tags ts_omit_logtail -trimpath -ldflags="-s -w" \
-            -o /tmp/tssp .
+          set -euo pipefail
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" go build \
+              -tags ts_omit_logtail -trimpath -ldflags="-s -w" \
+              -o /tmp/tssp-"${target%/*}-${target#*/}" .
+          done

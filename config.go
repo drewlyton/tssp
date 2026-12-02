@@ -40,6 +40,14 @@ type Config struct {
 	// existing gateway contract. It has no effect without an auth URL.
 	QR bool `json:"qr"`
 
+	// PrintURL let the CLI print the node URL to stdout for a human. It is
+	// unused by the stdin contract, which always gets NDJSON on stdout.
+	PrintURL bool `json:"print_url"`
+
+	// TCP publishes raw TCP ports on the node. Each is relayed byte-for-byte to
+	// a backend, so any TCP protocol works, not just HTTP.
+	TCP []TCPForward `json:"tcp"`
+
 	// Ephemeral is a pointer so an omitted field can default to true while an
 	// explicit false still means false.
 	Ephemeral *bool `json:"ephemeral"`
@@ -65,6 +73,13 @@ type IdentityConfig struct {
 // enabled reports whether WhoIs should run for each request.
 func (i *IdentityConfig) enabled() bool {
 	return i != nil && i.LoginHeader != ""
+}
+
+// HTTPEnabled reports whether a tailnet HTTP listener should be created. A
+// TCP-only node is valid: it is how tssp fronts a database or any other
+// non-HTTP service.
+func (c Config) HTTPEnabled() bool {
+	return c.BackendAddr != ""
 }
 
 // EphemeralNode reports whether the node should register as ephemeral.
@@ -98,7 +113,16 @@ func parseConfig(data []byte) (Config, error) {
 	cfg.ControlURL = strings.TrimSpace(cfg.ControlURL)
 
 	cfg.BackendAddr = strings.TrimSpace(cfg.BackendAddr)
-	if err := validateBackendAddr(cfg.BackendAddr); err != nil {
+	if cfg.BackendAddr != "" {
+		if err := validateBackendAddr(cfg.BackendAddr); err != nil {
+			return Config{}, err
+		}
+	}
+
+	if len(cfg.TCP) == 0 && cfg.BackendAddr == "" {
+		return Config{}, errors.New("config: backend_addr or at least one tcp forward is required")
+	}
+	if err := validateTCPForwards(cfg.TCP, cfg.BackendAddr != ""); err != nil {
 		return Config{}, err
 	}
 

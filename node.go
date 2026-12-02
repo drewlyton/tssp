@@ -60,6 +60,14 @@ func newTailscaleServer(cfg Config, logf logger) *tsnet.Server {
 // starts the listeners once the node is running, and keeps watching status so
 // a node removed from the tailnet prints a fresh login URL.
 func run(ctx context.Context, cfg Config, out *emitter, logf logger) error {
+	lock, err := acquireStateLock(cfg.NodeDir())
+	if err != nil {
+		// A second process on one node directory would corrupt
+		// tailscaled.state, so this stops instead of racing.
+		return fatal(err)
+	}
+	defer lock.release()
+
 	server := newTailscaleServer(cfg, logf)
 	if err := server.Start(); err != nil {
 		// A start failure is local setup: an unusable state directory, a
@@ -75,27 +83,35 @@ func run(ctx context.Context, cfg Config, out *emitter, logf logger) error {
 		return fmt.Errorf("tsnet local client: %w", err)
 	}
 
-	backend, err := url.Parse("http://" + cfg.BackendAddr)
-	if err != nil {
-		server.Close()
-		return fatal(fmt.Errorf("backend address: %w", err))
+	var backend *url.URL
+	if cfg.HTTPEnabled() {
+		backend, err = url.Parse("http://" + cfg.BackendAddr)
+		if err != nil {
+			server.Close()
+			return fatal(fmt.Errorf("backend address: %w", err))
+		}
 	}
 
+	relay := newTCPRelay(logf)
 	servers := &httpServers{logf: logf, errs: make(chan error, 1)}
 	defer func() {
 		servers.shutdown()
+		relay.shutdown(shutdownTimeout)
 		// No logout: closing the listeners and the server lets an ephemeral
 		// node be reaped by control, and a quick restart with the same Dir
 		// reuses its name and URL.
 		server.Close()
 	}()
 
-	handler := newProxyHandler(proxyConfig{
-		Backend:  backend,
-		Identity: cfg.Identity,
-		WhoIs:    client.WhoIs,
-		Logf:     logf,
-	})
+	var handler http.Handler
+	if backend != nil {
+		handler = newProxyHandler(proxyConfig{
+			Backend:  backend,
+			Identity: cfg.Identity,
+			WhoIs:    client.WhoIs,
+			Logf:     logf,
+		})
+	}
 
 	// Up blocks until the node is authorized; a terminal backend error is only
 	// visible here, so the status poll alone is not enough.
@@ -131,6 +147,9 @@ func run(ctx context.Context, cfg Config, out *emitter, logf logger) error {
 		case err := <-servers.errs:
 			return err
 
+		case err := <-relay.errs:
+			return err
+
 		case <-poll.C:
 			poll.Reset(statusPollInterval)
 
@@ -156,7 +175,7 @@ func run(ctx context.Context, cfg Config, out *emitter, logf logger) error {
 			if started || status.BackendState != ipn.Running.String() {
 				continue
 			}
-			if err := servers.serve(server, cfg, status, handler, out); err != nil {
+			if err := bindAndReport(server, servers, relay, cfg, status, handler, out); err != nil {
 				// A missing HTTPS toggle can be a netmap snapshot that is still
 				// catching up. Keep polling for a short grace period before
 				// treating `https: on` as an unfixable configuration error.
@@ -191,10 +210,13 @@ type httpServers struct {
 	errs chan error
 }
 
-// serve binds the tailnet listeners and only then publishes `running`, so the
-// supervisor never advertises a URL that cannot accept a connection.
-func (h *httpServers) serve(
+// bindAndReport binds every configured listener and only then publishes
+// `running`, so a supervisor never advertises a URL or port that cannot accept
+// a connection.
+func bindAndReport(
 	server tailnetListener,
+	servers *httpServers,
+	relay *tcpRelay,
 	cfg Config,
 	status *ipnstate.Status,
 	handler http.Handler,
@@ -207,12 +229,12 @@ func (h *httpServers) serve(
 	if err != nil {
 		return fatal(err)
 	}
-	running, err := runningEventFor(status, plan.TLS)
+	running, err := runningEventFor(status, plan.TLS, cfg.TCP)
 	if err != nil {
 		return err
 	}
 	if plan.Warning != "" {
-		h.logf("%s", plan.Warning)
+		servers.logf("%s", plan.Warning)
 	}
 
 	if plan.TLS {
@@ -220,19 +242,23 @@ func (h *httpServers) serve(
 		if err != nil {
 			return fmt.Errorf("listen tls: %w", err)
 		}
-		h.start(tlsListener, handler)
+		servers.start(tlsListener, handler)
 
 		redirectListener, err := server.Listen("tcp", listenAddrHTTP)
 		if err != nil {
 			return fmt.Errorf("listen redirect: %w", err)
 		}
-		h.start(redirectListener, redirectHandler(running.URL))
-	} else {
+		servers.start(redirectListener, redirectHandler(running.URL))
+	} else if cfg.HTTPEnabled() {
 		listener, err := server.Listen("tcp", listenAddrHTTP)
 		if err != nil {
 			return fmt.Errorf("listen: %w", err)
 		}
-		h.start(listener, handler)
+		servers.start(listener, handler)
+	}
+
+	if err := relay.serve(server, cfg.TCP); err != nil {
+		return err
 	}
 
 	out.write(running)
@@ -276,7 +302,7 @@ func redirectHandler(baseURL string) http.Handler {
 	})
 }
 
-func runningEventFor(status *ipnstate.Status, tls bool) (runningEvent, error) {
+func runningEventFor(status *ipnstate.Status, tls bool, forwards []TCPForward) (runningEvent, error) {
 	if status == nil || status.Self == nil {
 		return runningEvent{}, errors.New("tailscale status has no self node")
 	}
@@ -297,7 +323,7 @@ func runningEventFor(status *ipnstate.Status, tls bool) (runningEvent, error) {
 	if host == "" && len(ips) > 0 {
 		host = ips[0]
 	}
-	if host == "" {
+	if host == "" && len(forwards) == 0 {
 		return runningEvent{}, errors.New("tailscale status has no DNS name or tailnet IP")
 	}
 
@@ -310,11 +336,16 @@ func runningEventFor(status *ipnstate.Status, tls bool) (runningEvent, error) {
 
 	event := runningEvent{
 		Event:   "running",
-		URL:     scheme(tls) + "://" + host,
 		DNSName: dnsName,
 		IPs:     ips,
 		TLS:     tls,
 		Tags:    tags,
+		TCP:     tcpEvents(forwards),
+	}
+	// A TCP-only node has no HTTP URL to report; supervisors print the ports
+	// from `TCP` instead.
+	if host != "" && (tls || len(forwards) == 0) {
+		event.URL = scheme(tls) + "://" + host
 	}
 	if status.Self.KeyExpiry != nil {
 		event.KeyExpiry = status.Self.KeyExpiry.UTC().Format(time.RFC3339)
