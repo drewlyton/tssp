@@ -46,21 +46,21 @@ Pin a version or choose a directory:
 
 ```sh
 curl -fsSL https://github.com/drewlyton/tssp/releases/latest/download/install.sh \
-  | sh -s -- --version 0.3.1 --dir "$HOME/.local/bin"
+  | sh -s -- --version 0.3.2 --dir "$HOME/.local/bin"
 ```
 
 The script detects the OS and architecture, downloads the matching archive,
 verifies it against the release `SHA256SUMS`, and installs to `/usr/local/bin`
 when that is writable, otherwise `~/.local/bin`. It needs `curl` (or `wget`),
 `tar`, and `sha256sum` or `shasum`. Use `--dir`, `TSSP_INSTALL_DIR`, or
-`INSTALL_DIR` to choose another directory, and `--help` for the rest.
+`INSTALL_DIR` to choose another directory, and `--help` for the rest. The
+script is [`install.sh`](install.sh) in this repository.
 
 ### Release archive (manual)
 
-
-
-This detects the platform and version, verifies the archive against the
-published checksum, and installs the binary.
+If you would rather not pipe a script, download and verify the archive
+yourself. This detects the platform and version, checks it against the
+published `SHA256SUMS`, and installs the binary.
 
 ```sh
 version=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
@@ -119,7 +119,7 @@ xattr -d com.apple.quarantine /usr/local/bin/tssp
 ```sh
 go install github.com/drewlyton/tssp@latest
 # or pin a release:
-go install github.com/drewlyton/tssp@v0.3.0
+go install github.com/drewlyton/tssp@v0.3.2
 ```
 
 Requires Go 1.27.4 or newer, and `$(go env GOPATH)/bin` on `PATH`. `go install`
@@ -144,8 +144,11 @@ files outside its state directory.
 ```sh
 # remove
 sudo rm /usr/local/bin/tssp
-rm -rf ~/.config/tssp        # or the --state-dir you used
+rm -rf <the state directory you used>
 ```
+
+The default state directory is `os.UserConfigDir()/tssp`:
+`~/.config/tssp` on Linux and `~/Library/Application Support/tssp` on macOS.
 
 ### Containers
 
