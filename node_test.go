@@ -369,3 +369,38 @@ func TestListenerDeathIsReportedAsRetryable(t *testing.T) {
 		t.Fatal("listener death was not reported")
 	}
 }
+
+func TestConnectErrorExplainsARejectedKey(t *testing.T) {
+	keyed := Config{AuthKey: "tskey-auth-example"}
+	// Verbatim shape of what control returns for a consumed single-use key.
+	rejected := errors.New("tsnet.Up: backend: invalid key: API key tskey-auth-exampleCNTRL not valid")
+
+	err := connectError(keyed, rejected)
+	if !isFatal(err) || exitStatusFor(err) != exitFatal {
+		t.Fatalf("exit status = %d, want %d (a rejected key never fixes itself)",
+			exitStatusFor(err), exitFatal)
+	}
+	if !errors.Is(err, rejected) {
+		t.Error("the control error is no longer wrapped; a log reader loses it")
+	}
+	for _, want := range []string{"connect: ", "single-use", "reusable"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want %q", err, want)
+		}
+	}
+
+	// Without a key there is nothing to have rejected, so do not speculate.
+	plain := connectError(Config{}, rejected)
+	if strings.Contains(plain.Error(), "single-use") {
+		t.Errorf("error = %q, want no auth-key hint for an interactive node", plain)
+	}
+
+	// A terminal error that is not about the key keeps its own message.
+	other := connectError(keyed, errors.New("backend: tailnet policy forbids this node"))
+	if strings.Contains(other.Error(), "single-use") {
+		t.Errorf("error = %q, want no auth-key hint for an unrelated failure", other)
+	}
+	if !strings.Contains(other.Error(), "tailnet policy forbids") {
+		t.Errorf("error = %q, want the original message", other)
+	}
+}

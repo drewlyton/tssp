@@ -147,7 +147,7 @@ func run(ctx context.Context, cfg Config, out *emitter, logf logger) error {
 				// expired auth key, a control server that refuses the node, or
 				// a tailnet policy that forbids it. None of those fix
 				// themselves, so stop rather than restart-loop.
-				return fatal(fmt.Errorf("connect: %w", err))
+				return connectError(cfg, err)
 			}
 
 		case err := <-servers.errs:
@@ -364,6 +364,37 @@ func scheme(tls bool) string {
 		return "https"
 	}
 	return "http"
+}
+
+// connectError turns a terminal backend error into the fatal error the process
+// exits with. Control reports every unusable key as "invalid key: API key ...
+// not valid" and never says why, so when a key was supplied the message names
+// the likely cause. The most common one for a second node is a single-use key
+// that the first registration already spent.
+func connectError(cfg Config, err error) error {
+	hint := ""
+	if cfg.AuthKey != "" {
+		hint = authKeyRejectedHint(err)
+	}
+	if hint == "" {
+		return fatal(fmt.Errorf("connect: %w", err))
+	}
+	return fatal(fmt.Errorf("connect: %w (%s)", err, hint))
+}
+
+// authKeyRejectedHint reports the next thing to check when control refused the
+// key, or "" when the error is about something else entirely.
+func authKeyRejectedHint(err error) string {
+	if err == nil {
+		return ""
+	}
+	message := strings.ToLower(err.Error())
+	if !strings.Contains(message, "invalid key") &&
+		!strings.Contains(message, "not valid") {
+		return ""
+	}
+	return "the auth key was rejected: it may be single-use and already consumed, " +
+		"expired, or revoked; create a reusable key to register more than one node"
 }
 
 // controlWarning names a node that is neither running nor waiting on an
