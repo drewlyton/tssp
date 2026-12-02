@@ -21,32 +21,151 @@ There are two front ends over one core:
 - **stdin contract** (no arguments) for a supervisor. It is unchanged, so
   existing supervisors keep working byte for byte.
 
-## Build
+## Requirements
 
-```sh
-CGO_ENABLED=0 go build -trimpath -o tssp .
-# or, to stamp the version the way releases do:
-CGO_ENABLED=0 go build -trimpath \
-  -ldflags="-X main.version=$(git describe --tags --always)" -o tssp .
-```
-
-Release binaries target `linux/amd64`, `linux/arm64`, `darwin/amd64`, and
-`darwin/arm64`. `tsnet`'s userspace network stack needs no cgo, so one code
-path serves all four.
+- A Tailscale tailnet, and a way to authorize a node: an auth key, or a browser
+  for interactive login.
+- **HTTPS Certificates** enabled on the tailnet (admin console → DNS page) for
+  an `https://` URL. Without it, tssp serves plain HTTP on `:80`.
+- Tailnet ACL access for the clients that should reach the node. A node only
+  carries the tags its auth key was created with, so a tagged key plus a grant
+  is the usual setup.
+- Outbound network access to the Tailscale control plane and DERP relays.
+- Linux or macOS, amd64 or arm64. No root, no `/dev/net/tun`, no `NET_ADMIN`,
+  and no published ports: the node runs on tsnet's userspace network stack.
 
 ## Install
 
+### Release archive (recommended)
+
+This detects the platform and version, verifies the archive against the
+published checksum, and installs the binary.
+
 ```sh
-go install github.com/drewlyton/tssp@latest
+version=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+  https://github.com/drewlyton/tssp/releases/latest | sed 's#.*/tag/v##')
+
+os=$(uname -s | tr '[:upper:]' '[:lower:]')
+arch=$(uname -m)
+case "$arch" in
+  x86_64) arch=amd64 ;;
+  arm64|aarch64) arch=arm64 ;;
+esac
+
+base="https://github.com/drewlyton/tssp/releases/download/v${version}"
+curl -fsSLO "$base/tssp_${version}_${os}_${arch}.tar.gz"
+curl -fsSLO "$base/SHA256SUMS"
+
+# Linux
+grep "tssp_${version}_${os}_${arch}.tar.gz$" SHA256SUMS | sha256sum -c -
+# macOS uses shasum instead:
+# grep "tssp_${version}_${os}_${arch}.tar.gz$" SHA256SUMS | shasum -a 256 -c -
+
+tar xzf "tssp_${version}_${os}_${arch}.tar.gz"
+sudo install -m 0755 "tssp_${version}_${os}_${arch}/tssp" /usr/local/bin/tssp
+tssp --version
 ```
 
-Or download a static archive for linux or macOS (amd64/arm64) and its checksum
-from the [releases page](https://github.com/drewlyton/tssp/releases). Release
+Without sudo, install to a directory on `PATH`:
+
+```sh
+mkdir -p ~/.local/bin
+install -m 0755 "tssp_${version}_${os}_${arch}/tssp" ~/.local/bin/tssp
+```
+
+| Platform | Archive |
+|---|---|
+| Linux x86-64 | `tssp_<version>_linux_amd64.tar.gz` |
+| Linux arm64 | `tssp_<version>_linux_arm64.tar.gz` |
+| macOS Intel | `tssp_<version>_darwin_amd64.tar.gz` |
+| macOS Apple Silicon | `tssp_<version>_darwin_arm64.tar.gz` |
+
+Each archive contains the binary, this README, and the LICENSE. Release
 binaries are built with `CGO_ENABLED=0` and `-tags ts_omit_logtail`, so an
 embedded node does not upload its logs to Tailscale.
 
-> A Linux binary runs on Linux only. On macOS use the `darwin` archive; the
-> Linux build inside Docker also works.
+> A Linux binary runs on Linux only. Use the `darwin` archive on macOS.
+
+**macOS Gatekeeper.** A downloaded binary is not notarized. If macOS refuses to
+run it, clear the quarantine flag once:
+
+```sh
+xattr -d com.apple.quarantine /usr/local/bin/tssp
+```
+
+### go install
+
+```sh
+go install github.com/drewlyton/tssp@latest
+# or pin a release:
+go install github.com/drewlyton/tssp@v0.3.0
+```
+
+Requires Go 1.27.4 or newer, and `$(go env GOPATH)/bin` on `PATH`. `go install`
+cannot pass build tags, so this build does not include `ts_omit_logtail`; use a
+release archive when the node must not upload logs.
+
+### Build from source
+
+```sh
+git clone https://github.com/drewlyton/tssp
+cd tssp
+CGO_ENABLED=0 go build -trimpath -tags ts_omit_logtail \
+  -ldflags="-s -w -X main.version=$(git describe --tags --always)" -o tssp .
+```
+
+### Upgrade and remove
+
+Replace the binary; node state and the remembered name stay in the state
+directory, so the URL survives an upgrade. tssp installs no service and no
+files outside its state directory.
+
+```sh
+# remove
+sudo rm /usr/local/bin/tssp
+rm -rf ~/.config/tssp        # or the --state-dir you used
+```
+
+### Containers
+
+tssp is a single static binary. In a container it needs no privileges, no
+`/dev/net/tun`, and no published ports; it only needs CA certificates so it can
+reach the control plane.
+
+Point `--serve` at an address reachable from inside the container, and give it a
+writable `--state-dir` on a volume so the node survives a restart. An official
+image is not published yet; copy the binary into a base image, or build it in a
+multi-stage Dockerfile with the source build above.
+
+## Quick start
+
+```sh
+tssp --serve 3000
+```
+
+On first run tssp prints a login URL. Open it in a browser and authorize the
+node. tssp then prints the URL to share:
+
+```text
+ready: https://quiet-lantern-42.tailnet.ts.net
+```
+
+Open that from another device on the tailnet. Requests return `502 Bad Gateway`
+until the application on port 3000 answers; that is the readiness signal, not an
+error. `Ctrl-C` stops the node.
+
+To register without the browser prompt, use an auth key. A key created with a
+tag joins the node with that tag:
+
+```sh
+TS_AUTHKEY=tskey-auth-... tssp --serve 3000
+# or keep it out of the environment and argv:
+tssp --serve 3000 --authkey-file ~/.config/tssp/authkey
+```
+
+The node name is a memorable random one (`quiet-lantern-42`) unless you pass
+`--hostname`. It is remembered per app, so restarting keeps the same URL and
+certificate.
 
 ## CLI
 

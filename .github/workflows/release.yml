@@ -35,7 +35,7 @@ jobs:
             tar -C dist -czf "dist/${name}.tar.gz" "${name}"
             rm -rf "dist/${name}"
           done
-          (cd dist && sha256sum ./*.tar.gz > SHA256SUMS)
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
 
       - name: Publish release
         env:
