@@ -27,9 +27,9 @@ There are two front ends over one core:
   for interactive login.
 - **HTTPS Certificates** enabled on the tailnet (admin console → DNS page) for
   an `https://` URL. Without it, tssp serves plain HTTP on `:80`.
-- Tailnet ACL access for the clients that should reach the node. A node only
-  carries the tags its auth key was created with, so a tagged key plus a grant
-  is the usual setup.
+- Tailnet ACL access for the clients that should reach the node, matched against
+  the tag it joins with. That tag comes from the auth key, or from `--tag` when
+  a login authorizes a tag the user owns; a tagged key is the usual setup.
 - Outbound network access to the Tailscale control plane and DERP relays.
 - Linux or macOS, amd64 or arm64. No root, no `/dev/net/tun`, no `NET_ADMIN`,
   and no published ports: the node runs on tsnet's userspace network stack.
@@ -178,13 +178,30 @@ Open that from another device on the tailnet. Requests return `502 Bad Gateway`
 until the application on port 3000 answers; that is the readiness signal, not an
 error. `Ctrl-C` stops the node.
 
-To register without the browser prompt, use an auth key. A key created with a
-tag joins the node with that tag:
+To register without the browser prompt, use an auth key. A key can carry a tag:
 
 ```sh
 TS_AUTHKEY=tskey-auth-... tssp --serve 3000
 # or keep it out of the environment and argv:
 tssp --serve 3000 --authkey-file ~/.config/tssp/authkey
+```
+
+To request a tag without a key, pass `--tag` and authorize in the browser:
+
+```sh
+tssp --serve 3000 --tag tag:dev-preview
+```
+
+Control applies a requested tag only when `tagOwners` lets the requester own it.
+For a keyed node the requester is the key, so the key must already carry the
+tag. **For an interactive login the requester is you**, the user who authorizes
+the node, so a tag you own needs no key at all. A tag control refuses is dropped
+without failing the registration, and tssp warns when the applied set does not
+include what it asked for:
+
+```text
+tssp: control did not apply tag:dev-preview; the node joined as an untagged node.
+Check tagOwners for this login, and that the auth key carries the tag.
 ```
 
 The node name is a memorable random one (`quiet-lantern-42`) unless you pass
@@ -219,8 +236,8 @@ Without `--hostname`, the node name is a memorable random one
 a restart keeps the same URL and certificate. Changing the listen port is a
 different app and gets a new name; changing where a forward points does not.
 
-A tagged node also prints the tags it joined with, so the auth key that defined
-them can be confirmed from this output rather than from another device:
+A tagged node also prints the tags it joined with, so you can confirm what
+control applied from this output rather than from another device:
 
 ```text
 ready: https://pale-pebble-40.tailnet.ts.net
@@ -235,6 +252,7 @@ tags:  tag:dev-preview
 | `--https auto\|on\|off` | Tailscale HTTPS certificates. |
 | `--state-dir path` | Node state; defaults to the per-user config directory. |
 | `--ephemeral` | Reap the node when it goes offline. Default `true`. |
+| `--tag tag:name` | Request an ACL tag; repeatable. `tag:` is added when omitted. Applied by control only if `tagOwners` allows the requester to own it, so an interactive login can tag a node without a key. |
 | `--identity` | Inject `Tailscale-User-*` headers from `WhoIs`. |
 | `--authkey-file path` | Read the key from a file, keeping it out of argv. |
 | `--control-url url` | Non-default coordination server. |
@@ -313,6 +331,7 @@ Closing stdin, `SIGTERM`, or `SIGINT` requests shutdown.
 |---|---|---|
 | `state_dir` | required | Node state lives in `<state_dir>/<sanitized-hostname>/tailscaled.state`. |
 | `hostname` | `tssp` | Sanitized to a DNS label. Control may suffix a collision. The CLI generates a memorable random name instead. |
+| `tags` | none | ACL tags to request, generic and repeatable. `tag:` is added when omitted. Control applies only what `tagOwners` permits the requester to own. |
 | `auth_key` | `TS_AUTHKEY`, then `TS_AUTH_KEY`, then interactive login | Optional. Never read from argv. Empty starts interactive authorization. |
 | `control_url` | upstream default | For a non-default control plane (for example Headscale). |
 | `https` | `auto` | `auto`, `on`, or `off`. See below. |
@@ -366,9 +385,11 @@ interactive authorization. tssp emits `login` with the authorization URL, plus
 `running` and starts proxying. The node state is kept under `state_dir`, so a
 restart before the node is reaped reuses the same identity and URL.
 
-Tags are fixed when a node first joins. An interactive login normally produces
-an untagged node; use a tagged auth key when the node must carry a tag. An
-untagged node also has a key expiry, which `running.key_expiry` reports.
+An interactive login produces an untagged node unless tags are requested. Pass
+`--tag` (or `tags` in the contract) and control applies them if `tagOwners`
+allows the authorizing user to own them; that is the way to get a tagged node
+without creating an auth key. An untagged node has a key expiry, which
+`running.key_expiry` reports; a tagged one does not.
 
 ## HTTPS planning
 
@@ -437,12 +458,15 @@ identity headers.
 - Auth precedence is `auth_key` from config, then the environment. If the state
   directory already holds an enrolled node, the key is ignored unless
   `TSNET_FORCE_LOGIN=1`.
-- Tags come from the auth key. Create the key in the admin console with the
-  tag the node should carry; a keyed login joins with that tag, and `running`
-  reports the applied list. There is no tag flag and no advertise path, because
-  advertising a tag the key cannot apply silently produces an untagged node.
-  Interactive login produces an untagged node, and tags are fixed at first
-  login.
+- Tags are requested, not set. `--tag` / `tags` becomes
+  `Hostinfo.RequestTags`, and control applies a tag only when `tagOwners` lets
+  the requester own it: the auth key for a keyed node, the authorizing user for
+  an interactive login. A refused tag is dropped silently, so tssp compares the
+  request against `running.tags` and warns when they disagree. `running` always
+  reports what control applied, which is authoritative.
+- Tags are fixed at first join for a *keyed* node: the key is what control
+  checks. Retagging an existing node means a new state directory, or the
+  admin console. A re-login of the same state directory reuses its identity.
 - Ephemeral is the default. Control reaps an offline ephemeral node after
   30–60 minutes. A restart with the same state directory and name before then
   reuses the node and URL.

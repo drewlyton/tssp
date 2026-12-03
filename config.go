@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"tailscale.com/tailcfg"
 )
 
 const (
@@ -34,6 +36,13 @@ type Config struct {
 	ControlURL  string `json:"control_url"`
 	HTTPS       string `json:"https"`
 	BackendAddr string `json:"backend_addr"`
+
+	// Tags are ACL tags the node requests. Control applies them only when
+	// tagOwners permits the requester to own them: the auth key's tag for a
+	// keyed node, or the authorizing user for an interactive login. Anything
+	// control refuses is dropped silently, so the node joins untagged;
+	// warnUnappliedTags turns that into a warning.
+	Tags []string `json:"tags"`
 
 	// QR asks tssp to emit a `qr` event alongside `login`, matching ebb's
 	// existing gateway contract. It has no effect without an auth URL.
@@ -111,6 +120,12 @@ func parseConfig(data []byte) (Config, error) {
 	cfg.AuthKey = strings.TrimSpace(cfg.AuthKey)
 	cfg.ControlURL = strings.TrimSpace(cfg.ControlURL)
 
+	tags, err := normalizeTags(cfg.Tags)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Tags = tags
+
 	cfg.BackendAddr = strings.TrimSpace(cfg.BackendAddr)
 	if cfg.BackendAddr != "" {
 		if err := validateBackendAddr(cfg.BackendAddr); err != nil {
@@ -173,6 +188,33 @@ func validateBackendAddr(addr string) error {
 	}
 
 	return nil
+}
+
+// normalizeTags trims, dedups, and adds the "tag:" prefix that `tailscale up
+// --advertise-tags` also adds, then rejects anything control would reject. A
+// bad tag is then a config error the operator sees immediately, rather than a
+// node that joins without it.
+func normalizeTags(tags []string) ([]string, error) {
+	normalized := make([]string, 0, len(tags))
+	seen := make(map[string]struct{}, len(tags))
+	for _, raw := range tags {
+		tag := strings.TrimSpace(raw)
+		if tag == "" {
+			continue
+		}
+		if !strings.HasPrefix(tag, "tag:") {
+			tag = "tag:" + tag
+		}
+		if err := tailcfg.CheckTag(tag); err != nil {
+			return nil, fmt.Errorf("config: tag %q: %w", raw, err)
+		}
+		if _, ok := seen[tag]; ok {
+			continue
+		}
+		seen[tag] = struct{}{}
+		normalized = append(normalized, tag)
+	}
+	return normalized, nil
 }
 
 func parseHTTPSMode(raw string) (string, error) {

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -53,10 +54,13 @@ func newTailscaleServer(cfg Config, logf logger) *tsnet.Server {
 		Hostname:   cfg.Hostname,
 		AuthKey:    cfg.AuthKey,
 		ControlURL: cfg.ControlURL,
-		// Tags are a property of the auth key: a key created with a tag joins
-		// the node with that tag. Advertising them here would be a second,
-		// silently failure-prone way to ask for the same thing.
-		Ephemeral: cfg.EphemeralNode(),
+		// A requested tag reaches control as Hostinfo.RequestTags. Control
+		// applies it only if tagOwners lets the requester own it: the auth
+		// key's tag for a keyed node, the authorizing user for an interactive
+		// login. A refusal is silent, so warnUnappliedTags reports it once the
+		// netmap says what was actually applied.
+		AdvertiseTags: cfg.Tags,
+		Ephemeral:     cfg.EphemeralNode(),
 		// UserLogf carries the interactive auth URL and status updates. Logf
 		// is tsnet's verbose backend debug and would drown the supervisor log.
 		UserLogf: logf,
@@ -182,6 +186,11 @@ func run(ctx context.Context, cfg Config, out *emitter, logf logger) error {
 
 			if started || status.BackendState != ipn.Running.String() {
 				continue
+			}
+			// Report a refusal before binding, so it reaches the operator
+			// alongside the URL rather than after they have shared it.
+			if msg := warnUnappliedTags(cfg.Tags, status); msg != "" {
+				logf("%s", msg)
 			}
 			if err := bindAndReport(server, servers, relay, cfg, status, handler, out); err != nil {
 				// A missing HTTPS toggle can be a netmap snapshot that is still
@@ -400,6 +409,55 @@ func scheme(tls bool) string {
 		return "https"
 	}
 	return "http"
+}
+
+// warnUnappliedTags reports tags the operator asked for that control did not
+// apply. Control drops a tag the requester cannot own without failing the
+// registration, so a node joins untagged while the ACL grant the operator
+// expected to match points at a tag nothing carries. Naming it is the
+// difference between a diagnosable 30 seconds and a silent misconfiguration.
+//
+// It returns "" when every requested tag was applied. Extra tags are not
+// reported: a key that carries its own tag applies it whether or not it was
+// requested here.
+func warnUnappliedTags(requested []string, status *ipnstate.Status) string {
+	if len(requested) == 0 || status == nil || status.Self == nil {
+		return ""
+	}
+	applied := make(map[string]struct{}, status.Self.Tags.Len())
+	for _, tag := range status.Self.Tags.All() {
+		applied[tag] = struct{}{}
+	}
+
+	missing := make([]string, 0, len(requested))
+	for _, tag := range requested {
+		if _, ok := applied[tag]; !ok {
+			missing = append(missing, tag)
+		}
+	}
+	if len(missing) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(
+		"tssp: control did not apply %s; the node joined as %s. "+
+			"Check tagOwners for this login, and that the auth key carries the tag.",
+		strings.Join(missing, ", "),
+		describeTags(applied),
+	)
+}
+
+// describeTags renders the applied set for a diagnostic, naming the untagged
+// case explicitly so the message cannot read as a formatting glitch.
+func describeTags(applied map[string]struct{}) string {
+	if len(applied) == 0 {
+		return "an untagged node"
+	}
+	tags := make([]string, 0, len(applied))
+	for tag := range applied {
+		tags = append(tags, tag)
+	}
+	sort.Strings(tags)
+	return strings.Join(tags, ", ")
 }
 
 // connectError turns a terminal backend error into the fatal error the process

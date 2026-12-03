@@ -332,3 +332,52 @@ func TestReadConfigRejectsEmptyStdin(t *testing.T) {
 		t.Fatal("readConfig() succeeded on empty stdin, want error")
 	}
 }
+
+func TestParseConfigAcceptsTagsWithoutAnAuthKey(t *testing.T) {
+	// The point of the flag: a tagged node with no key, authorized in a
+	// browser. Nothing in config validation may require a key for a tag.
+	cfg, err := parseConfig([]byte(`{
+		"state_dir":"/tmp/tssp",
+		"hostname":"dev-preview",
+		"tags":[" tag:dev-preview "],
+		"backend_addr":"127.0.0.1:3000"
+	}`))
+	if err != nil {
+		t.Fatalf("parseConfig: %v", err)
+	}
+	if cfg.AuthKey != "" {
+		t.Errorf("AuthKey = %q, want an unkeyed node", cfg.AuthKey)
+	}
+	if len(cfg.Tags) != 1 || cfg.Tags[0] != "tag:dev-preview" {
+		t.Errorf("Tags = %#v, want [tag:dev-preview]", cfg.Tags)
+	}
+}
+
+func TestNormalizeTagsAddsPrefixDedupsAndSortsNothing(t *testing.T) {
+	got, err := normalizeTags([]string{"dev-preview", "tag:dev-preview", " tag:other ", ""})
+	if err != nil {
+		t.Fatalf("normalizeTags: %v", err)
+	}
+	want := []string{"tag:dev-preview", "tag:other"}
+	if len(got) != len(want) {
+		t.Fatalf("Tags = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("Tags[%d] = %q, want %q (order must follow the request)", i, got[i], want[i])
+		}
+	}
+}
+
+func TestNormalizeTagsRejectsWhatControlWould(t *testing.T) {
+	// A tag that reaches control invalid fails the whole registration, so it
+	// must fail here, where the operator is still looking at the command.
+	for _, bad := range []string{"tag:", "tag:1nope", "tag:has space", "tag:under_score"} {
+		if _, err := normalizeTags([]string{bad}); err == nil {
+			t.Errorf("normalizeTags(%q) succeeded, want an error", bad)
+		}
+	}
+	if _, err := normalizeTags([]string{"tag:ok-tag-2"}); err != nil {
+		t.Errorf("normalizeTags rejected a valid tag: %v", err)
+	}
+}

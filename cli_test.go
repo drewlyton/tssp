@@ -377,3 +377,29 @@ func TestHumanOutputOmitsTagsWhenUntagged(t *testing.T) {
 		t.Errorf("stdout = %q, want no tags line for an untagged node", buf.String())
 	}
 }
+
+func TestCLITagFlagIsRepeatableWithoutAKey(t *testing.T) {
+	cfg := mustParseFlags(t, "--serve", "3000", "--tag", "dev-preview", "--tag", "tag:other")
+
+	if cfg.AuthKey != "" {
+		t.Errorf("AuthKey = %q, want the interactive-login path", cfg.AuthKey)
+	}
+	want := []string{"tag:dev-preview", "tag:other"}
+	if len(cfg.Tags) != len(want) {
+		t.Fatalf("Tags = %#v, want %#v", cfg.Tags, want)
+	}
+	for i := range want {
+		if cfg.Tags[i] != want[i] {
+			t.Errorf("Tags[%d] = %q, want %q", i, cfg.Tags[i], want[i])
+		}
+	}
+}
+
+func TestCLIRejectsAnInvalidTagBeforeStartingANode(t *testing.T) {
+	// A tag control refuses costs a registration and a login before failing,
+	// so it has to be a flag error instead.
+	if _, err := parseFlagsForTest(t, map[string]string{"HOME": "/home/ebb"},
+		"--serve", "3000", "--tag", "tag:not a tag"); err == nil {
+		t.Fatal("parseFlags accepted an invalid tag")
+	}
+}

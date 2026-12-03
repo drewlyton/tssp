@@ -39,6 +39,7 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 		hostname                                   string
 		https                                      string
 		stateDir                                   string
+		tags                                       tagList
 		forwards                                   forwardList
 		identity, ephemeral, printURL, showVersion bool
 		controlURL, authKeyFile                    string
@@ -53,6 +54,7 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 	flags.StringVar(&https, "https", httpsAuto, "`auto`, `on`, or `off`")
 	flags.StringVar(&stateDir, "state-dir", "",
 		"node state directory; defaults to a per-user directory")
+	flags.Var(&tags, "tag", "request an ACL tag, e.g. `tag:myapp` (repeatable)")
 	flags.Var(&forwards, "tcp", "forward `[port=]host:port` over raw TCP (repeatable)")
 	flags.BoolVar(&identity, "identity", false,
 		"inject Tailscale-User-* identity headers from WhoIs")
@@ -91,6 +93,7 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 		BackendAddr: serve,
 		HTTPS:       https,
 		ControlURL:  controlURL,
+		Tags:        tags,
 		TCP:         forwards,
 	}
 	cfg.Ephemeral = &ephemeral
@@ -166,6 +169,17 @@ func defaultIdentityConfig() *IdentityConfig {
 	}
 }
 
+// tagList and forwardList exist so a repeated flag appends rather than
+// overwrites. flag.Var has no built-in slice support.
+type tagList []string
+
+func (t *tagList) String() string { return strings.Join(*t, ",") }
+
+func (t *tagList) Set(value string) error {
+	*t = append(*t, value)
+	return nil
+}
+
 type forwardList []TCPForward
 
 func (f *forwardList) String() string {
@@ -198,6 +212,7 @@ Examples:
   tssp --serve 3000
   tssp --serve 127.0.0.1:8080 --hostname myapp --authkey-file ~/.config/tssp/authkey
   tssp --tcp 5432 --hostname mydb
+  tssp --serve 3000 --tag tag:dev-preview   # tag by logging in, no key
   tssp --serve 3000 --tcp 5432=127.0.0.1:5432
 
 Flags:
@@ -210,6 +225,9 @@ Flags:
                         127.0.0.1
   --hostname name       node name on the tailnet (the app name); defaults to
                         random words plus a number, reused across restarts
+  --tag tag:name        request an ACL tag; repeatable. Needs tagOwners to
+                        allow it: an auth key's tag, or your user for an
+                        interactive login
   --https auto|on|off   Tailscale HTTPS certificates (default auto)
   --state-dir path      node state directory
   --ephemeral           reap the node when it goes offline (default true)
@@ -224,10 +242,10 @@ Environment:
   TS_AUTH_KEY           legacy auth key variable
   TSSP_VERBOSE          log per-connection TLS handshake diagnostics
 
-With no auth key tssp prints a login URL and waits for authorization.
-Tags come from the auth key: create the key with the tag the node should
-carry. There is no --tag flag, because advertising a tag the key cannot
-apply silently produces an untagged node.
+With no auth key tssp prints a login URL and waits for authorization; the
+user who authorizes is who must be allowed to own any --tag, per tagOwners.
+A tag control refuses is dropped silently and the node joins untagged, so
+tssp warns when the netmap does not list a tag it asked for.
 `
 }
 

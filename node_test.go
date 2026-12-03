@@ -435,3 +435,71 @@ func TestServerErrorLogDropsTLSHandshakeNoise(t *testing.T) {
 		t.Errorf("line = %q, want the stderr prefix", lines[1])
 	}
 }
+
+func TestWarnUnappliedTags(t *testing.T) {
+	statusWith := func(tags ...string) *ipnstate.Status {
+		return &ipnstate.Status{Self: &ipnstate.PeerStatus{Tags: tagSlice(tags...)}}
+	}
+
+	// Every requested tag applied: nothing to say.
+	if msg := warnUnappliedTags([]string{"tag:dev-preview"}, statusWith("tag:dev-preview")); msg != "" {
+		t.Errorf("message = %q, want silence when every tag was applied", msg)
+	}
+
+	// The failure this guards: control dropped the tag, so the node joined
+	// untagged and the ACL grant nothing matches looks like a tssp bug.
+	msg := warnUnappliedTags([]string{"tag:dev-preview"}, statusWith())
+	if !strings.Contains(msg, "tag:dev-preview") {
+		t.Errorf("message = %q, want the tag that was dropped", msg)
+	}
+	if !strings.Contains(msg, "untagged node") {
+		t.Errorf("message = %q, want the applied state named", msg)
+	}
+	if !strings.Contains(msg, "tagOwners") {
+		t.Errorf("message = %q, want the thing to check", msg)
+	}
+
+	// Partially applied is still worth reporting, and must name only the gap.
+	partial := warnUnappliedTags([]string{"tag:a", "tag:b"}, statusWith("tag:a"))
+	if !strings.Contains(partial, "tag:b") || strings.Contains(partial, "tag:a,") {
+		t.Errorf("message = %q, want only the unapplied tag", partial)
+	}
+
+	// A key that carries its own tag applies it unrequested; that is not a
+	// problem, so nothing is reported.
+	if msg := warnUnappliedTags([]string{"tag:a"}, statusWith("tag:a", "tag:from-key")); msg != "" {
+		t.Errorf("message = %q, want silence for extra applied tags", msg)
+	}
+
+	// No tags requested, or no self node yet: nothing to compare against.
+	if msg := warnUnappliedTags(nil, statusWith()); msg != "" {
+		t.Errorf("message = %q, want silence with no request", msg)
+	}
+	if msg := warnUnappliedTags([]string{"tag:a"}, &ipnstate.Status{}); msg != "" {
+		t.Errorf("message = %q, want silence without a self node", msg)
+	}
+}
+
+func TestNodeRequestsConfiguredTags(t *testing.T) {
+	cfg, err := parseConfig([]byte(`{
+		"state_dir":"/tmp/tssp",
+		"hostname":"dev-preview",
+		"tags":["dev-preview"],
+		"backend_addr":"127.0.0.1:3000"
+	}`))
+	if err != nil {
+		t.Fatalf("parseConfig: %v", err)
+	}
+
+	server := newTailscaleServer(cfg, func(string, ...any) {})
+	// AdvertiseTags becomes Hostinfo.RequestTags, which is how control learns
+	// what the node is asking for; dropping it here is how --tag silently
+	// stops working.
+	if len(server.AdvertiseTags) != 1 || server.AdvertiseTags[0] != "tag:dev-preview" {
+		t.Errorf("AdvertiseTags = %#v, want [tag:dev-preview]", server.AdvertiseTags)
+	}
+	// The unkeyed case is the reason this exists: no key, still tagged.
+	if server.AuthKey != "" {
+		t.Errorf("AuthKey = %q, want the interactive-login path", server.AuthKey)
+	}
+}
