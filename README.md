@@ -117,9 +117,9 @@ xattr -d com.apple.quarantine /usr/local/bin/tssp
 ### go install
 
 ```sh
-go install github.com/drewlyton/tssp@latest
+go install github.com/drewlyton/tssp/cmd/tssp@latest
 # or pin a release:
-go install github.com/drewlyton/tssp@v0.3.2
+go install github.com/drewlyton/tssp/cmd/tssp@v0.3.2
 ```
 
 Requires Go 1.27.4 or newer, and `$(go env GOPATH)/bin` on `PATH`. `go install`
@@ -132,7 +132,7 @@ release archive when the node must not upload logs.
 git clone https://github.com/drewlyton/tssp
 cd tssp
 CGO_ENABLED=0 go build -trimpath -tags ts_omit_logtail \
-  -ldflags="-s -w -X main.version=$(git describe --tags --always)" -o tssp .
+  -ldflags="-s -w -X main.version=$(git describe --tags --always)" -o tssp ./cmd/tssp
 ```
 
 ### Upgrade and remove
@@ -480,7 +480,7 @@ identity headers.
 `tsnet` needs stdin for the duration of the process, so keep the pipe open:
 
 ```sh
-CGO_ENABLED=0 go build -o tssp .
+CGO_ENABLED=0 go build -o tssp ./cmd/tssp
 
 {
   cat <<'JSON'

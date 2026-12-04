@@ -1,4 +1,4 @@
-package main
+package tssp
 
 import (
 	"context"
@@ -128,7 +128,7 @@ type Node struct {
 // network, or the environment. No node directory is created here; Up does
 // that after validation has passed.
 func New(cfg Config) (*Node, error) {
-	normalized, err := normalizeConfig(cfg)
+	normalized, err := Normalize(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -301,7 +301,7 @@ func (n *Node) Up(ctx context.Context) error {
 				return err
 			}
 
-			running, err := runningFromStatus(status, plan.TLS, n.cfg.TCP)
+			running, err := RunningFromStatus(status, plan.TLS, n.cfg.TCP)
 			if err != nil {
 				return err
 			}
@@ -403,7 +403,7 @@ func (n *Node) Serve(ctx context.Context, handler http.Handler) error {
 	}
 	// The HTTP listener owns 80 and 443. Up deliberately does not check this:
 	// a TCP-only node may publish them, and only Serve knows a handler exists.
-	if err := validateTCPForwards(n.cfg.TCP, true); err != nil {
+	if err := ValidateTCPForwards(n.cfg.TCP, true); err != nil {
 		return err
 	}
 	if err := n.beginServing(); err != nil {
@@ -681,9 +681,11 @@ func redirectHandler(baseURL string) http.Handler {
 	})
 }
 
-// runningFromStatus snapshots what a caller needs to advertise the node. The
-// status view is only valid for this call, so everything is copied.
-func runningFromStatus(status *ipnstate.Status, tls bool, forwards []TCPForward) (Running, error) {
+// RunningFromStatus snapshots what a caller needs to advertise the node from a
+// status view: Up takes the snapshot it later reports, and a caller that
+// already holds a status can resolve the same values. The status view is only
+// valid for this call, so everything is copied.
+func RunningFromStatus(status *ipnstate.Status, tls bool, forwards []TCPForward) (Running, error) {
 	if status == nil || status.Self == nil {
 		return Running{}, errors.New("tailscale status has no self node")
 	}
@@ -731,14 +733,6 @@ func runningFromStatus(status *ipnstate.Status, tls bool, forwards []TCPForward)
 		running.KeyExpiry = status.Self.KeyExpiry.UTC()
 	}
 	return running, nil
-}
-
-func runningEventFor(status *ipnstate.Status, tls bool, forwards []TCPForward) (runningEvent, error) {
-	running, err := runningFromStatus(status, tls, forwards)
-	if err != nil {
-		return runningEvent{}, err
-	}
-	return runningEventFrom(running), nil
 }
 
 func scheme(tls bool) string {
