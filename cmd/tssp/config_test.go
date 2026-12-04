@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"path/filepath"
 	"reflect"
@@ -439,5 +440,32 @@ func TestParseConfigAcceptsTagsWithoutAnAuthKey(t *testing.T) {
 	}
 	if len(cfg.Tags) != 1 || cfg.Tags[0] != "tag:dev-preview" {
 		t.Errorf("Tags = %#v, want [tag:dev-preview]", cfg.Tags)
+	}
+}
+
+// TestWireConfigRejectsAForwardOnAnHTTPPort pins the check that has to happen
+// before the node exists. Up creates the state directory, takes the flock, and
+// enrolls, so a config error found in Serve is a config error that already
+// spent an auth key and left state on disk. A supervisor sees exit 78 for this.
+func TestWireConfigRejectsAForwardOnAnHTTPPort(t *testing.T) {
+	cases := map[string]string{
+		"port 80 with an http backend":  `{"state_dir":"/s","backend_addr":"127.0.0.1:4000","tcp":[{"listen_port":80,"target":"127.0.0.1:8080"}]}`,
+		"port 443 with an http backend": `{"state_dir":"/s","backend_addr":"127.0.0.1:4000","tcp":[{"listen_port":443,"target":"127.0.0.1:8443"}]}`,
+	}
+
+	for name, raw := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := ParseWireConfig([]byte(raw)); err == nil {
+				t.Fatal("ParseWireConfig accepted a forward on an HTTP port")
+			} else if !errors.Is(err, tssp.ErrConfig) {
+				t.Errorf("err = %v, want ErrConfig", err)
+			}
+		})
+	}
+
+	// A TCP-only node legitimately publishes both, so the check must not be
+	// applied when there is no HTTP listener.
+	if _, err := ParseWireConfig([]byte(`{"state_dir":"/s","tcp":[{"listen_port":80,"target":"127.0.0.1:8080"},{"listen_port":443,"target":"127.0.0.1:8443"}]}`)); err != nil {
+		t.Errorf("TCP-only config with ports 80 and 443 rejected: %v", err)
 	}
 }

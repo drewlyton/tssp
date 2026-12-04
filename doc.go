@@ -68,7 +68,8 @@
 //	defer node.Close()
 //
 // The accessors and WhoIs are safe to call from any goroutine while the node
-// runs, which is what a request handler needs.
+// runs, which is what a request handler needs. After Close they report the
+// closed node rather than the last snapshot: empty identity, ErrClosed.
 //
 // Close is idempotent and safe after a failed Up: it releases whatever Up had
 // acquired before returning its error and reports nil for a second call. Call

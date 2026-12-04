@@ -2,8 +2,8 @@ package main
 
 // This file pins the NDJSON subprocess contract and the human CLI output that
 // supervisors and operators depend on. It exists to make the library extraction
-// provable: every later stage moves code between packages and must leave every
-// byte below unchanged.
+// provable: the library refactor moved code between packages and left every
+// event byte and exit status below unchanged.
 //
 // Nothing here exercises the library. These are assertions about what leaves
 // stdout and what leaves the process, which is what ebb pins in

@@ -719,6 +719,12 @@ func (n *Node) teardown() {
 	n.watchCancel, n.watchDone = nil, nil
 	n.servers, n.relay = nil, nil
 	n.lock, n.server = nil, nil
+	// The client, the listener seam, and the snapshot go with the server.
+	// Leaving the client behind makes WhoIs return a raw tsnet error that a
+	// caller cannot classify, and leaving the snapshot behind makes URL and
+	// DNSName describe a node that is gone.
+	n.client, n.listen = nil, nil
+	n.running = Running{}
 	n.mu.Unlock()
 
 	// The watcher stops before the server it polls, so it cannot observe a
@@ -750,9 +756,12 @@ func (n *Node) teardown() {
 // method the proxy needs.
 func (n *Node) WhoIs(ctx context.Context, remoteAddr string) (UserIdentity, error) {
 	n.mu.Lock()
-	client := n.client
+	client, closed := n.client, n.closed
 	n.mu.Unlock()
 	if client == nil {
+		if closed {
+			return UserIdentity{}, ErrClosed
+		}
 		return UserIdentity{}, ErrNotUp
 	}
 	response, err := client.WhoIs(ctx, remoteAddr)
@@ -828,10 +837,9 @@ type httpServers struct {
 	// so Serve takes the error and a fresh process tries again.
 	errs chan error
 
-	// mu guards the two slices. Bind and shutdown run on the Serve goroutine
-	// in the documented order, but a bind failure unwinds through shutdown
-	// while a listener goroutine may still report, so the copy is taken under
-	// a lock rather than relied on to be single-threaded.
+	// mu guards the two slices so shutdown's copy cannot tear against a bind
+	// failure unwinding through it in the same call. The documented order makes
+	// the two sequential; the lock keeps that true if it ever is not.
 	mu      sync.Mutex
 	servers []*http.Server
 	// listeners are kept so shutdown closes the socket itself. A server that
@@ -892,8 +900,9 @@ func (w serverErrorWriter) Write(p []byte) (int, error) {
 }
 
 // shutdown drains every server and then closes its listener. The close is not
-// redundant: Shutdown waits for in-flight requests, and a listener left open
-// during that wait keeps accepting new ones.
+// redundant: Shutdown only closes listeners a Serve goroutine has already
+// registered, so a listener handed over before that goroutine ran would keep
+// accepting after the node reported it had stopped.
 func (h *httpServers) shutdown() {
 	h.mu.Lock()
 	servers, listeners := h.servers, h.listeners
