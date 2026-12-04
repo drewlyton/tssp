@@ -55,6 +55,21 @@
 // "everything is bound" moment to report. A caller that fails to bind closes
 // the Node and creates a new one.
 //
+// Calls on one Node are sequential, not concurrent. Up, Serve, and ServeTCP
+// may each be in flight only one at a time, and Close must not overlap any of
+// them: cancel the context, wait for Serve to return, and then Close. This is
+// the same lifetime a process has, so it costs a CLI nothing, and it removes a
+// race the terminal case cannot avoid — tsnet requires that its Close never run
+// before or concurrently with its Start, so a Close landing inside Up could
+// tear down a backend that is still initializing. The three-line idiom is
+//
+//	ctx, cancel := context.WithCancel(context.Background())
+//	go func() { <-signals; cancel() }()
+//	defer node.Close()
+//
+// The accessors and WhoIs are safe to call from any goroutine while the node
+// runs, which is what a request handler needs.
+//
 // Close is idempotent and safe after a failed Up: it releases whatever Up had
 // acquired before returning its error and reports nil for a second call. Call
 // it once, deferred, right after New, and every path is covered.
