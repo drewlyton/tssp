@@ -50,9 +50,9 @@ func TestRunningFromStatusTaggedNode(t *testing.T) {
 		},
 	}
 
-	running, err := RunningFromStatus(status, true, nil)
+	running, err := runningFromStatus(status, true, nil)
 	if err != nil {
-		t.Fatalf("RunningFromStatus: %v", err)
+		t.Fatalf("runningFromStatus: %v", err)
 	}
 	if running.URL != "https://preview.tailnet.ts.net" {
 		t.Errorf("URL = %q", running.URL)
@@ -85,9 +85,9 @@ func TestRunningFromStatusUntaggedNodeCarriesExpiry(t *testing.T) {
 		},
 	}
 
-	running, err := RunningFromStatus(status, false, nil)
+	running, err := runningFromStatus(status, false, nil)
 	if err != nil {
-		t.Fatalf("RunningFromStatus: %v", err)
+		t.Fatalf("runningFromStatus: %v", err)
 	}
 	if running.URL != "http://preview.tailnet.ts.net" {
 		t.Errorf("URL = %q", running.URL)
@@ -108,9 +108,9 @@ func TestRunningFromStatusFallsBackToTailnetIP(t *testing.T) {
 		Self:         &ipnstate.PeerStatus{},
 	}
 
-	running, err := RunningFromStatus(status, false, nil)
+	running, err := runningFromStatus(status, false, nil)
 	if err != nil {
-		t.Fatalf("RunningFromStatus: %v", err)
+		t.Fatalf("runningFromStatus: %v", err)
 	}
 	if running.URL != "http://100.64.0.9" {
 		t.Errorf("URL = %q, want the IP fallback", running.URL)
@@ -126,20 +126,20 @@ func TestRunningFromStatusRejectsTLSWithoutDNSName(t *testing.T) {
 		Self:         &ipnstate.PeerStatus{},
 	}
 
-	if _, err := RunningFromStatus(status, true, nil); err == nil {
-		t.Fatal("RunningFromStatus with TLS and no DNS name succeeded, want error")
+	if _, err := runningFromStatus(status, true, nil); err == nil {
+		t.Fatal("runningFromStatus with TLS and no DNS name succeeded, want error")
 	}
 }
 
 func TestRunningFromStatusRequiresSelfNode(t *testing.T) {
-	if _, err := RunningFromStatus(nil, true, nil); err == nil {
-		t.Fatal("RunningFromStatus(nil) succeeded, want error")
+	if _, err := runningFromStatus(nil, true, nil); err == nil {
+		t.Fatal("runningFromStatus(nil) succeeded, want error")
 	}
-	if _, err := RunningFromStatus(&ipnstate.Status{}, true, nil); err == nil {
-		t.Fatal("RunningFromStatus without Self succeeded, want error")
+	if _, err := runningFromStatus(&ipnstate.Status{}, true, nil); err == nil {
+		t.Fatal("runningFromStatus without Self succeeded, want error")
 	}
-	if _, err := RunningFromStatus(&ipnstate.Status{Self: &ipnstate.PeerStatus{}}, true, nil); err == nil {
-		t.Fatal("RunningFromStatus without a name or IP succeeded, want error")
+	if _, err := runningFromStatus(&ipnstate.Status{Self: &ipnstate.PeerStatus{}}, true, nil); err == nil {
+		t.Fatal("runningFromStatus without a name or IP succeeded, want error")
 	}
 }
 
@@ -150,9 +150,9 @@ func TestRunningFromStatusCarriesTCPForwards(t *testing.T) {
 	}
 	forwards := []TCPForward{{ListenPort: 5432, Target: "127.0.0.1:5432"}}
 
-	running, err := RunningFromStatus(status, false, forwards)
+	running, err := runningFromStatus(status, false, forwards)
 	if err != nil {
-		t.Fatalf("RunningFromStatus: %v", err)
+		t.Fatalf("runningFromStatus: %v", err)
 	}
 	// A TCP-only node has no HTTP URL to advertise; the CLI prints the ports.
 	if running.URL != "" {
@@ -253,9 +253,9 @@ func testServingNode(t *testing.T, cfg Config, tn tailnetListener, status *ipnst
 	if err != nil {
 		t.Fatalf("planHTTPS: %v", err)
 	}
-	running, err := RunningFromStatus(status, plan.TLS, cfg.TCP)
+	running, err := runningFromStatus(status, plan.TLS, cfg.TCP)
 	if err != nil {
-		t.Fatalf("RunningFromStatus: %v", err)
+		t.Fatalf("runningFromStatus: %v", err)
 	}
 
 	var served []Running
@@ -632,7 +632,7 @@ func TestServeTCPBindsForwardsAndReportsOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("planHTTPS: %v", err)
 	}
-	running, err := RunningFromStatus(status, plan.TLS, forwards)
+	running, err := runningFromStatus(status, plan.TLS, forwards)
 	if err != nil {
 		t.Fatalf("runningFromStatus: %v", err)
 	}

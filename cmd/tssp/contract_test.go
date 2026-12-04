@@ -15,8 +15,6 @@ import (
 	"errors"
 	"testing"
 	"time"
-
-	"tailscale.com/ipn/ipnstate"
 )
 
 // eventLines decodes a newline-delimited stream into raw JSON objects, so a
@@ -273,16 +271,5 @@ func TestContractExitCodes(t *testing.T) {
 	}
 	if exitUsage == 0 || exitRetry == 0 {
 		t.Fatal("a non-clean exit status is 0")
-	}
-}
-
-// TestContractRunningRequiresSelf pins that a status without a self node is an
-// error rather than a half-filled event.
-func TestContractRunningRequiresSelf(t *testing.T) {
-	if _, err := runningEventFor(&ipnstate.Status{}, false, nil); err == nil {
-		t.Fatal("runningEventFor accepted a status with no self node")
-	}
-	if _, err := runningEventFor(nil, false, nil); err == nil {
-		t.Fatal("runningEventFor accepted a nil status")
 	}
 }
