@@ -99,3 +99,19 @@ func TestStdinIsTerminalIsFalseForDevNull(t *testing.T) {
 		t.Error("stdinIsTerminal(/dev/null) = true, want false")
 	}
 }
+
+func TestVerboseLogsReadsTSSPVerbose(t *testing.T) {
+	for value, want := range map[string]bool{
+		"":      false,
+		"0":     false,
+		"no":    false,
+		"1":     true,
+		"true":  true,
+		" YES ": true,
+	} {
+		t.Setenv("TSSP_VERBOSE", value)
+		if got := verboseLogs(); got != want {
+			t.Errorf("verboseLogs() with TSSP_VERBOSE=%q = %v, want %v", value, got, want)
+		}
+	}
+}

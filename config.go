@@ -14,10 +14,6 @@ import (
 )
 
 const (
-	httpsAuto = "auto"
-	httpsOn   = "on"
-	httpsOff  = "off"
-
 	// defaultHostname is used when the caller does not supply one. tsnet
 	// otherwise falls back to the OS hostname, which is a random id in most
 	// containers.
@@ -26,10 +22,79 @@ const (
 	maxDNSLabelLen = 63
 )
 
-// Config is the single JSON line the supervisor writes to stdin at startup.
-// Unknown fields are ignored so a newer supervisor can add fields without
-// breaking an older binary.
+// ErrConfig marks a failure that no restart will fix: the configuration is
+// wrong, or it asks for a tailnet feature that is missing.
+var ErrConfig = errors.New("config")
+
+// HTTPSMode is the requested certificate policy. The zero value is HTTPSAuto,
+// so a caller that does not care about TLS gets the adaptive behaviour.
+type HTTPSMode int
+
+const (
+	HTTPSAuto HTTPSMode = iota
+	HTTPSOn
+	HTTPSOff
+)
+
+func (m HTTPSMode) String() string {
+	switch m {
+	case HTTPSOn:
+		return "on"
+	case HTTPSOff:
+		return "off"
+	default:
+		return "auto"
+	}
+}
+
+// Config is the library's description of one node. It has no JSON tags: the
+// wire form is WireConfig, because the supervisor contract and a library
+// caller deliberately disagree about defaults such as ephemerality.
 type Config struct {
+	// StateDir is required. Nodes live in <StateDir>/<hostname>.
+	StateDir   string
+	Hostname   string
+	AuthKey    string
+	ControlURL string
+	HTTPS      HTTPSMode
+	Tags       []string
+	TCP        []TCPForward
+	Identity   *IdentityConfig
+
+	// Ephemeral is false by default: a library node should survive its host
+	// process restarting.
+	Ephemeral bool
+
+	// Verbose keeps per-connection diagnostics that are otherwise dropped.
+	Verbose bool
+
+	// Logf receives human diagnostics. Nil discards them.
+	Logf func(format string, args ...any)
+
+	// OnLoginURL is called once per distinct auth URL. Nil disables it.
+	OnLoginURL func(url string)
+
+	// OnServing is called once per Serve/ServeTCP after every bind succeeded.
+	OnServing func(Running)
+}
+
+// IdentityConfig controls how tssp turns a tailnet peer into headers for the
+// backend. Names and prefixes are configurable because tssp replaces gateways
+// with different downstream conventions.
+type IdentityConfig struct {
+	LoginHeader   string
+	NameHeader    string
+	UserIDHeader  string
+	SecretHeader  string
+	Secret        string
+	StripPrefixes []string
+	StripHeaders  []string
+}
+
+// WireConfig is the single JSON line the supervisor writes to stdin at
+// startup. Unknown fields are ignored so a newer supervisor can add fields
+// without breaking an older binary.
+type WireConfig struct {
 	StateDir    string `json:"state_dir"`
 	Hostname    string `json:"hostname"`
 	AuthKey     string `json:"auth_key"`
@@ -54,7 +119,7 @@ type Config struct {
 
 	// TCP publishes raw TCP ports on the node. Each is relayed byte-for-byte to
 	// a backend, so any TCP protocol works, not just HTTP.
-	TCP []TCPForward `json:"tcp"`
+	TCP []wireTCPForward `json:"tcp"`
 
 	// Ephemeral is a pointer so an omitted field can default to true while an
 	// explicit false still means false.
@@ -62,13 +127,15 @@ type Config struct {
 
 	// Identity is optional. When present but without a login_header, identity
 	// injection is disabled and the request is forwarded unchanged.
-	Identity *IdentityConfig `json:"identity"`
+	Identity *wireIdentity `json:"identity"`
 }
 
-// IdentityConfig controls how tssp turns a tailnet peer into headers for the
-// backend. Names and prefixes are configurable because tssp replaces gateways
-// with different downstream conventions.
-type IdentityConfig struct {
+type wireTCPForward struct {
+	ListenPort int    `json:"listen_port"`
+	Target     string `json:"target"`
+}
+
+type wireIdentity struct {
 	LoginHeader   string   `json:"login_header"`
 	NameHeader    string   `json:"name_header"`
 	UserIDHeader  string   `json:"user_id_header"`
@@ -78,47 +145,102 @@ type IdentityConfig struct {
 	StripHeaders  []string `json:"strip_headers"`
 }
 
-// enabled reports whether WhoIs should run for each request.
-func (i *IdentityConfig) enabled() bool {
-	return i != nil && i.LoginHeader != ""
-}
-
-// HTTPEnabled reports whether a tailnet HTTP listener should be created. A
-// TCP-only node is valid: it is how tssp fronts a database or any other
-// non-HTTP service.
-func (c Config) HTTPEnabled() bool {
-	return c.BackendAddr != ""
-}
-
-// EphemeralNode reports whether the node should register as ephemeral.
-func (c Config) EphemeralNode() bool {
-	if c.Ephemeral == nil {
-		return true
-	}
-	return *c.Ephemeral
-}
-
-// NodeDir is the per-node state directory. tsnet keeps tailscaled.state here,
-// so one hostname gets one node directory.
-func (c Config) NodeDir() string {
-	return filepath.Join(c.StateDir, c.Hostname)
-}
-
-func parseConfig(data []byte) (Config, error) {
-	var cfg Config
+// ParseWireConfig decodes the supervisor line. It validates only what the
+// wire form itself can know: the backend address shape and the requirement
+// that there be something to serve. Everything else is normalizeConfig's job,
+// so an empty line still fails here with the message ebb pins.
+func ParseWireConfig(data []byte) (WireConfig, error) {
+	var cfg WireConfig
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return Config{}, fmt.Errorf("config: %w", err)
+		return WireConfig{}, fmt.Errorf("%w: %w", ErrConfig, err)
 	}
 
 	cfg.StateDir = strings.TrimSpace(cfg.StateDir)
 	if cfg.StateDir == "" {
-		return Config{}, errors.New("config: state_dir is required")
+		return WireConfig{}, fmt.Errorf("%w: state_dir is required", ErrConfig)
+	}
+
+	cfg.Hostname = strings.TrimSpace(cfg.Hostname)
+	cfg.AuthKey = strings.TrimSpace(cfg.AuthKey)
+	cfg.ControlURL = strings.TrimSpace(cfg.ControlURL)
+
+	if _, err := parseHTTPSMode(cfg.HTTPS); err != nil {
+		return WireConfig{}, err
+	}
+
+	cfg.BackendAddr = strings.TrimSpace(cfg.BackendAddr)
+	if cfg.BackendAddr != "" {
+		if err := validateBackendAddr(cfg.BackendAddr); err != nil {
+			return WireConfig{}, err
+		}
+	}
+
+	if len(cfg.TCP) == 0 && cfg.BackendAddr == "" {
+		return WireConfig{}, fmt.Errorf("%w: backend_addr or at least one tcp forward is required", ErrConfig)
+	}
+
+	return cfg, nil
+}
+
+// Config maps the wire form onto the library form. An omitted ephemeral field
+// means true here, which is the opposite of Config's zero value on purpose:
+// the supervisor contract predates the library and ebb pins it.
+func (w WireConfig) Config() Config {
+	cfg := Config{
+		StateDir:   w.StateDir,
+		Hostname:   w.Hostname,
+		AuthKey:    w.AuthKey,
+		ControlURL: w.ControlURL,
+		HTTPS:      httpsModeFrom(w.HTTPS),
+		Tags:       append([]string(nil), w.Tags...),
+		Ephemeral:  w.Ephemeral == nil || *w.Ephemeral,
+		Identity:   w.Identity.config(),
+	}
+	if len(w.TCP) > 0 {
+		cfg.TCP = make([]TCPForward, 0, len(w.TCP))
+		for _, forward := range w.TCP {
+			cfg.TCP = append(cfg.TCP, TCPForward{
+				ListenPort: forward.ListenPort,
+				Target:     forward.Target,
+			})
+		}
+	}
+	return cfg
+}
+
+func (w *wireIdentity) config() *IdentityConfig {
+	if w == nil {
+		return nil
+	}
+	return &IdentityConfig{
+		LoginHeader:   w.LoginHeader,
+		NameHeader:    w.NameHeader,
+		UserIDHeader:  w.UserIDHeader,
+		SecretHeader:  w.SecretHeader,
+		Secret:        w.Secret,
+		StripPrefixes: append([]string(nil), w.StripPrefixes...),
+		StripHeaders:  append([]string(nil), w.StripHeaders...),
+	}
+}
+
+// normalizeConfig validates and normalizes a library Config without touching
+// the disk, the network, or the environment. New and the CLI both use it, so
+// the two front ends cannot drift.
+func normalizeConfig(cfg Config) (Config, error) {
+	cfg.StateDir = strings.TrimSpace(cfg.StateDir)
+	if cfg.StateDir == "" {
+		return Config{}, fmt.Errorf("%w: state_dir is required", ErrConfig)
 	}
 
 	cfg.Hostname = sanitizeHostname(cfg.Hostname)
-
 	cfg.AuthKey = strings.TrimSpace(cfg.AuthKey)
 	cfg.ControlURL = strings.TrimSpace(cfg.ControlURL)
+
+	switch cfg.HTTPS {
+	case HTTPSAuto, HTTPSOn, HTTPSOff:
+	default:
+		return Config{}, fmt.Errorf("%w: https must be auto, on, or off", ErrConfig)
+	}
 
 	tags, err := normalizeTags(cfg.Tags)
 	if err != nil {
@@ -126,27 +248,11 @@ func parseConfig(data []byte) (Config, error) {
 	}
 	cfg.Tags = tags
 
-	cfg.BackendAddr = strings.TrimSpace(cfg.BackendAddr)
-	if cfg.BackendAddr != "" {
-		if err := validateBackendAddr(cfg.BackendAddr); err != nil {
-			return Config{}, err
-		}
-	}
-
-	if len(cfg.TCP) == 0 && cfg.BackendAddr == "" {
-		return Config{}, errors.New("config: backend_addr or at least one tcp forward is required")
-	}
-	if err := validateTCPForwards(cfg.TCP, cfg.BackendAddr != ""); err != nil {
+	if err := validateTCPForwards(cfg.TCP, false); err != nil {
 		return Config{}, err
 	}
 
-	mode, err := parseHTTPSMode(cfg.HTTPS)
-	if err != nil {
-		return Config{}, err
-	}
-	cfg.HTTPS = mode
-
-	identity, err := parseIdentity(cfg.Identity)
+	identity, err := normalizeIdentity(cfg.Identity)
 	if err != nil {
 		return Config{}, err
 	}
@@ -155,24 +261,30 @@ func parseConfig(data []byte) (Config, error) {
 	return cfg, nil
 }
 
+// nodeDir is the per-node state directory. tsnet keeps tailscaled.state here,
+// so one hostname gets one node directory.
+func nodeDir(cfg Config) string {
+	return filepath.Join(cfg.StateDir, cfg.Hostname)
+}
+
 // validateBackendAddr requires a bare host:port that can be dialed as an HTTP
 // backend. It runs before tsnet starts, so a typo is a pure config error and
 // never creates a state directory or enrolls a node first.
 func validateBackendAddr(addr string) error {
 	if addr == "" {
-		return errors.New("config: backend_addr is required")
+		return fmt.Errorf("%w: backend_addr is required", ErrConfig)
 	}
 
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return fmt.Errorf("config: backend_addr %q: %w", addr, err)
+		return fmt.Errorf("%w: backend_addr %q: %w", ErrConfig, addr, err)
 	}
 	if host == "" {
-		return fmt.Errorf("config: backend_addr %q: host is required", addr)
+		return fmt.Errorf("%w: backend_addr %q: host is required", ErrConfig, addr)
 	}
 	portNumber, err := strconv.Atoi(port)
 	if err != nil || portNumber < 1 || portNumber > 65535 {
-		return fmt.Errorf("config: backend_addr %q: port must be a number from 1 to 65535", addr)
+		return fmt.Errorf("%w: backend_addr %q: port must be a number from 1 to 65535", ErrConfig, addr)
 	}
 
 	// url.Parse is the same parser run uses. Requiring the parsed host to be
@@ -180,11 +292,11 @@ func validateBackendAddr(addr string) error {
 	// stays a plain host:port.
 	parsed, err := url.Parse("http://" + addr)
 	if err != nil {
-		return fmt.Errorf("config: backend_addr %q: %w", addr, err)
+		return fmt.Errorf("%w: backend_addr %q: %w", ErrConfig, addr, err)
 	}
 	if parsed.Host != addr || parsed.User != nil || parsed.Path != "" ||
 		parsed.RawQuery != "" || parsed.Fragment != "" {
-		return fmt.Errorf("config: backend_addr %q: must be host:port only", addr)
+		return fmt.Errorf("%w: backend_addr %q: must be host:port only", ErrConfig, addr)
 	}
 
 	return nil
@@ -206,7 +318,7 @@ func normalizeTags(tags []string) ([]string, error) {
 			tag = "tag:" + tag
 		}
 		if err := tailcfg.CheckTag(tag); err != nil {
-			return nil, fmt.Errorf("config: tag %q: %w", raw, err)
+			return nil, fmt.Errorf("%w: tag %q: %w", ErrConfig, raw, err)
 		}
 		if _, ok := seen[tag]; ok {
 			continue
@@ -217,20 +329,30 @@ func normalizeTags(tags []string) ([]string, error) {
 	return normalized, nil
 }
 
-func parseHTTPSMode(raw string) (string, error) {
+func parseHTTPSMode(raw string) (HTTPSMode, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", httpsAuto:
-		return httpsAuto, nil
-	case httpsOn:
-		return httpsOn, nil
-	case httpsOff:
-		return httpsOff, nil
+	case "", HTTPSAuto.String():
+		return HTTPSAuto, nil
+	case HTTPSOn.String():
+		return HTTPSOn, nil
+	case HTTPSOff.String():
+		return HTTPSOff, nil
 	default:
-		return "", fmt.Errorf("config: https must be auto, on, or off, got %q", raw)
+		return HTTPSAuto, fmt.Errorf("%w: https must be auto, on, or off, got %q", ErrConfig, raw)
 	}
 }
 
-func parseIdentity(raw *IdentityConfig) (*IdentityConfig, error) {
+// httpsModeFrom maps a wire value without reporting an error, because
+// ParseWireConfig has already rejected an unknown mode before Config runs.
+func httpsModeFrom(raw string) HTTPSMode {
+	mode, err := parseHTTPSMode(raw)
+	if err != nil {
+		return HTTPSAuto
+	}
+	return mode
+}
+
+func normalizeIdentity(raw *IdentityConfig) (*IdentityConfig, error) {
 	if raw == nil {
 		return nil, nil
 	}
@@ -258,12 +380,12 @@ func parseIdentity(raw *IdentityConfig) (*IdentityConfig, error) {
 		"identity.secret_header":  identity.SecretHeader,
 	} {
 		if name != "" && !validHeaderName(name) {
-			return nil, fmt.Errorf("config: %s %q is not a valid HTTP header name", field, name)
+			return nil, fmt.Errorf("%w: %s %q is not a valid HTTP header name", ErrConfig, field, name)
 		}
 	}
 	for _, name := range identity.StripHeaders {
 		if !validHeaderName(name) {
-			return nil, fmt.Errorf("config: identity.strip_headers entry %q is not a valid HTTP header name", name)
+			return nil, fmt.Errorf("%w: identity.strip_headers entry %q is not a valid HTTP header name", ErrConfig, name)
 		}
 	}
 
@@ -336,18 +458,24 @@ func sanitizeHostname(raw string) string {
 	return label
 }
 
-// applyAuthKey applies the documented precedence for the key tssp passes to
-// tsnet: config first, then TS_AUTHKEY, then TS_AUTH_KEY. An empty key is
-// valid: tsnet then uses its remaining credential sources, including the
-// interactive login URL tssp publishes as a `login` event.
-func applyAuthKey(cfg *Config, getenv func(string) string) {
-	if cfg.AuthKey != "" {
-		return
+// classified attaches a category to an error without changing its message, so
+// a caller can branch on the category while a log reader still sees the cause.
+type classified struct {
+	class error
+	err   error
+}
+
+func (e *classified) Error() string { return e.err.Error() }
+
+func (e *classified) Unwrap() error { return e.err }
+
+func (e *classified) Is(target error) bool {
+	return target == e.class || errors.Is(e.err, target)
+}
+
+func classify(class, err error) error {
+	if err == nil {
+		return nil
 	}
-	for _, name := range []string{"TS_AUTHKEY", "TS_AUTH_KEY"} {
-		if key := strings.TrimSpace(getenv(name)); key != "" {
-			cfg.AuthKey = key
-			return
-		}
-	}
+	return &classified{class: class, err: err}
 }

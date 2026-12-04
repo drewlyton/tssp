@@ -8,26 +8,25 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-
-	"tailscale.com/client/tailscale/apitype"
-	"tailscale.com/tailcfg"
 )
 
 // whoisFunc resolves the tailnet peer behind remoteAddr. Production wraps
-// LocalClient().WhoIs; tests inject a fake so the proxy needs no tailnet.
-type whoisFunc func(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error)
+// Node.WhoIs; tests inject a fake so the proxy needs no tailnet.
+type whoisFunc func(ctx context.Context, remoteAddr string) (UserIdentity, error)
 
 var errNoUserIdentity = errors.New("peer has no tailnet user identity")
 
 type proxyConfig struct {
-	Backend  *url.URL
+	Target   *url.URL
 	Identity *IdentityConfig
 	WhoIs    whoisFunc
-	Logf     logger
+	Logf     func(format string, args ...any)
 }
 
-func newProxyHandler(cfg proxyConfig) http.Handler {
-	reverseProxy := httputil.NewSingleHostReverseProxy(cfg.Backend)
+// proxyHandler is self-contained on purpose: Stage 2 moves it into
+// tssp/proxy without edits, so it references no CLI state and no Node.
+func proxyHandler(cfg proxyConfig) http.Handler {
+	reverseProxy := httputil.NewSingleHostReverseProxy(cfg.Target)
 	// SSE must reach the browser on each upstream write, not on a buffer flush.
 	reverseProxy.FlushInterval = -1
 	// Errors here are reached before the response headers: a failed round trip
@@ -45,7 +44,7 @@ func newProxyHandler(cfg proxyConfig) http.Handler {
 	reverseProxy.Director = nil
 	reverseProxy.Rewrite = func(request *httputil.ProxyRequest) {
 		host := request.In.Host
-		request.SetURL(cfg.Backend)
+		request.SetURL(cfg.Target)
 		request.SetXForwarded()
 		// The backend binds on loopback, so the tailnet host the client used
 		// must survive the rewrite to the backend address.
@@ -53,19 +52,19 @@ func newProxyHandler(cfg proxyConfig) http.Handler {
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if cfg.Identity.enabled() {
+		if cfg.Identity != nil && cfg.Identity.LoginHeader != "" {
 			// Strip before resolving so only the identity this gateway found
 			// reaches the backend, then reject a peer we cannot name rather
 			// than forwarding an anonymous request as if it were authorized.
 			stripIdentityHeaders(r.Header, cfg.Identity)
 
-			profile, err := resolveIdentity(r.Context(), cfg.WhoIs, r.RemoteAddr)
+			identity, err := resolveIdentity(r.Context(), cfg.WhoIs, r.RemoteAddr)
 			if err != nil {
 				cfg.logf("proxy %s: %v", r.RemoteAddr, err)
 				http.Error(w, "bad gateway", http.StatusBadGateway)
 				return
 			}
-			injectIdentity(r.Header, cfg.Identity, profile)
+			injectIdentity(r.Header, cfg.Identity, identity)
 		}
 
 		reverseProxy.ServeHTTP(w, r)
@@ -83,18 +82,18 @@ func (cfg proxyConfig) logf(format string, args ...any) {
 // both this and a WhoIs failure: the client sees a gateway problem it can
 // retry, not an authorization decision it should cache. The reason is logged
 // to stderr.
-func resolveIdentity(ctx context.Context, whois whoisFunc, remoteAddr string) (*tailcfg.UserProfile, error) {
+func resolveIdentity(ctx context.Context, whois whoisFunc, remoteAddr string) (UserIdentity, error) {
 	if whois == nil {
-		return nil, errors.New("no WhoIs resolver configured")
+		return UserIdentity{}, errors.New("no WhoIs resolver configured")
 	}
-	response, err := whois(ctx, remoteAddr)
+	identity, err := whois(ctx, remoteAddr)
 	if err != nil {
-		return nil, err
+		return UserIdentity{}, err
 	}
-	if response == nil || response.UserProfile == nil || response.UserProfile.LoginName == "" {
-		return nil, errNoUserIdentity
+	if identity.LoginName == "" {
+		return UserIdentity{}, errNoUserIdentity
 	}
-	return response.UserProfile, nil
+	return identity, nil
 }
 
 // stripIdentityHeaders removes client-supplied copies of every header this
@@ -138,13 +137,13 @@ func hasAnyPrefix(value string, prefixes []string) bool {
 	return false
 }
 
-func injectIdentity(header http.Header, identity *IdentityConfig, profile *tailcfg.UserProfile) {
-	header.Set(identity.LoginHeader, profile.LoginName)
-	if identity.NameHeader != "" && profile.DisplayName != "" {
-		header.Set(identity.NameHeader, profile.DisplayName)
+func injectIdentity(header http.Header, identity *IdentityConfig, user UserIdentity) {
+	header.Set(identity.LoginHeader, user.LoginName)
+	if identity.NameHeader != "" && user.DisplayName != "" {
+		header.Set(identity.NameHeader, user.DisplayName)
 	}
-	if identity.UserIDHeader != "" && profile.ID != 0 {
-		header.Set(identity.UserIDHeader, strconv.FormatInt(int64(profile.ID), 10))
+	if identity.UserIDHeader != "" && user.UserID != 0 {
+		header.Set(identity.UserIDHeader, strconv.FormatInt(user.UserID, 10))
 	}
 	if identity.SecretHeader != "" && identity.Secret != "" {
 		header.Set(identity.SecretHeader, identity.Secret)

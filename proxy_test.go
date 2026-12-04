@@ -17,9 +17,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"tailscale.com/client/tailscale/apitype"
-	"tailscale.com/tailcfg"
 )
 
 type recordedRequest struct {
@@ -42,9 +39,9 @@ func echoBackend(t *testing.T) *httptest.Server {
 	return server
 }
 
-func whoisReturning(profile *tailcfg.UserProfile) whoisFunc {
-	return func(context.Context, string) (*apitype.WhoIsResponse, error) {
-		return &apitype.WhoIsResponse{UserProfile: profile}, nil
+func whoisReturning(user UserIdentity) whoisFunc {
+	return func(context.Context, string) (UserIdentity, error) {
+		return user, nil
 	}
 }
 
@@ -69,8 +66,8 @@ func newTestProxy(t *testing.T, backendURL string, identity *IdentityConfig, who
 	if err != nil {
 		t.Fatalf("parse backend URL: %v", err)
 	}
-	server := httptest.NewTLSServer(newProxyHandler(proxyConfig{
-		Backend:  backend,
+	server := httptest.NewTLSServer(proxyHandler(proxyConfig{
+		Target:   backend,
 		Identity: identity,
 		WhoIs:    whois,
 		Logf:     t.Logf,
@@ -85,8 +82,8 @@ func newPlainTestProxy(t *testing.T, backendURL string, identity *IdentityConfig
 	if err != nil {
 		t.Fatalf("parse backend URL: %v", err)
 	}
-	server := httptest.NewServer(newProxyHandler(proxyConfig{
-		Backend:  backend,
+	server := httptest.NewServer(proxyHandler(proxyConfig{
+		Target:   backend,
 		Identity: identity,
 		WhoIs:    whois,
 		Logf:     t.Logf,
@@ -116,8 +113,8 @@ func getThroughProxy(t *testing.T, proxy *httptest.Server, path string, mutate f
 
 func TestProxyInjectsIdentityAndStripsSpoofedHeaders(t *testing.T) {
 	backend := echoBackend(t)
-	proxy := newTestProxy(t, backend.URL, testIdentity(), whoisReturning(&tailcfg.UserProfile{
-		ID:          42,
+	proxy := newTestProxy(t, backend.URL, testIdentity(), whoisReturning(UserIdentity{
+		UserID:      42,
 		LoginName:   "alice@example.com",
 		DisplayName: "Alice",
 	}))
@@ -210,7 +207,7 @@ func TestProxyOmitsAbsentProfileFieldsAndStripsTheirSpoofs(t *testing.T) {
 	backend := echoBackend(t)
 	identity := testIdentity()
 	identity.Secret = "" // so the secret header is stripped but not re-injected
-	proxy := newTestProxy(t, backend.URL, identity, whoisReturning(&tailcfg.UserProfile{
+	proxy := newTestProxy(t, backend.URL, identity, whoisReturning(UserIdentity{
 		LoginName: "bob@example.com",
 	}))
 
@@ -240,13 +237,13 @@ func TestProxyOmitsAbsentProfileFieldsAndStripsTheirSpoofs(t *testing.T) {
 
 func TestProxyForbidsPeersWithoutIdentity(t *testing.T) {
 	cases := map[string]whoisFunc{
-		"nil response": func(context.Context, string) (*apitype.WhoIsResponse, error) {
-			return nil, nil
+		"nil identity": func(context.Context, string) (UserIdentity, error) {
+			return UserIdentity{}, nil
 		},
-		"tagged peer": func(context.Context, string) (*apitype.WhoIsResponse, error) {
-			return &apitype.WhoIsResponse{Node: &tailcfg.Node{}}, nil
+		"tagged peer": func(context.Context, string) (UserIdentity, error) {
+			return UserIdentity{}, nil
 		},
-		"empty login": whoisReturning(&tailcfg.UserProfile{DisplayName: "Tagged"}),
+		"empty login": whoisReturning(UserIdentity{DisplayName: "Tagged"}),
 	}
 
 	for name, whois := range cases {
@@ -262,8 +259,8 @@ func TestProxyForbidsPeersWithoutIdentity(t *testing.T) {
 }
 
 func TestProxyTreatsWhoIsFailureAsBadGateway(t *testing.T) {
-	proxy := newTestProxy(t, echoBackend(t).URL, testIdentity(), func(context.Context, string) (*apitype.WhoIsResponse, error) {
-		return nil, errors.New("peer not found")
+	proxy := newTestProxy(t, echoBackend(t).URL, testIdentity(), func(context.Context, string) (UserIdentity, error) {
+		return UserIdentity{}, errors.New("peer not found")
 	})
 
 	response := getThroughProxy(t, proxy, "/sync", nil)
@@ -274,9 +271,9 @@ func TestProxyTreatsWhoIsFailureAsBadGateway(t *testing.T) {
 
 func TestProxyWithoutIdentityForwardsUnchangedAndSkipsWhoIs(t *testing.T) {
 	backend := echoBackend(t)
-	proxy := newTestProxy(t, backend.URL, nil, func(context.Context, string) (*apitype.WhoIsResponse, error) {
+	proxy := newTestProxy(t, backend.URL, nil, func(context.Context, string) (UserIdentity, error) {
 		t.Error("WhoIs was called although identity injection is disabled")
-		return nil, errors.New("unexpected")
+		return UserIdentity{}, errors.New("unexpected")
 	})
 
 	response := getThroughProxy(t, proxy, "/plain", func(r *http.Request) {
@@ -307,7 +304,7 @@ func TestProxyReturnsBadGatewayWhenBackendIsUnreachable(t *testing.T) {
 	unreachable := "http://" + listener.Addr().String()
 	_ = listener.Close()
 
-	proxy := newTestProxy(t, unreachable, testIdentity(), whoisReturning(&tailcfg.UserProfile{
+	proxy := newTestProxy(t, unreachable, testIdentity(), whoisReturning(UserIdentity{
 		LoginName: "alice@example.com",
 	}))
 
@@ -421,11 +418,11 @@ func TestProxyUpgradesWebsocketAndKeepsIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse backend URL: %v", err)
 	}
-	proxy := httptest.NewServer(newProxyHandler(proxyConfig{
-		Backend:  backendURL,
+	proxy := httptest.NewServer(proxyHandler(proxyConfig{
+		Target:   backendURL,
 		Identity: testIdentity(),
-		WhoIs: whoisReturning(&tailcfg.UserProfile{
-			ID:          42,
+		WhoIs: whoisReturning(UserIdentity{
+			UserID:      42,
 			LoginName:   "alice@example.com",
 			DisplayName: "Alice",
 		}),
@@ -525,8 +522,8 @@ func TestInjectIdentityFormatsUserIDAndSkipsEmptyFields(t *testing.T) {
 	identity := testIdentity()
 	header := http.Header{}
 
-	injectIdentity(header, identity, &tailcfg.UserProfile{
-		ID:          tailcfg.UserID(123456789),
+	injectIdentity(header, identity, UserIdentity{
+		UserID:      123456789,
 		LoginName:   "alice@example.com",
 		DisplayName: "",
 	})

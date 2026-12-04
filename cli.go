@@ -1,23 +1,37 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
-// cliConfig is the resolved result of flag parsing: a Config plus the few
-// things that only matter to the interactive front end.
+// cliConfig is the resolved result of flag parsing: a library Config plus the
+// few things that only matter to the interactive front end.
 type cliConfig struct {
 	Config
+	BackendAddr string
+	PrintURL    bool
 	// stateDirExplicit records whether the user named a state directory, so a
 	// default can live under the per-user config dir without surprising anyone.
 	stateDirExplicit bool
+}
+
+// HTTPEnabled reports whether the CLI will pass a handler to Serve.
+func (c *cliConfig) HTTPEnabled() bool {
+	return c.BackendAddr != ""
+}
+
+// EphemeralNode reports the CLI's ephemeral decision. The flag defaults to
+// true because a CLI process is the node: when it dies, reaping is correct.
+func (c *cliConfig) EphemeralNode() bool {
+	return c.Ephemeral
 }
 
 // defaultStateDir is the per-user location for CLI nodes. The supervisor
@@ -51,7 +65,7 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 		"local `host:port` (or bare port) to serve over HTTP")
 	flags.StringVar(&hostname, "hostname", "",
 		"node name on the tailnet; defaults to `tssp-<serve port>`")
-	flags.StringVar(&https, "https", httpsAuto, "`auto`, `on`, or `off`")
+	flags.StringVar(&https, "https", HTTPSAuto.String(), "`auto`, `on`, or `off`")
 	flags.StringVar(&stateDir, "state-dir", "",
 		"node state directory; defaults to a per-user directory")
 	flags.Var(&tags, "tag", "request an ACL tag, e.g. `tag:myapp` (repeatable)")
@@ -77,37 +91,38 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil, errHelp
 		}
-		return nil, fmt.Errorf("%w\n\n%s", err, usageText())
+		return nil, fatal(fmt.Errorf("%w\n\n%s", err, usageText()))
 	}
 	if showVersion {
 		return nil, errVersion
 	}
 	if flags.NArg() > 0 {
-		return nil, fmt.Errorf("unexpected argument %q\n\n%s", flags.Arg(0), usageText())
+		return nil, fatal(fmt.Errorf("unexpected argument %q\n\n%s", flags.Arg(0), usageText()))
 	}
 
-	serve = normalizeBackendAddr(serve)
+	mode, err := parseHTTPSMode(https)
+	if err != nil {
+		return nil, err
+	}
 
+	backendAddr := normalizeBackendAddr(serve)
 	cfg := Config{
-		StateDir:    strings.TrimSpace(stateDir),
-		BackendAddr: serve,
-		HTTPS:       https,
-		ControlURL:  controlURL,
-		Tags:        tags,
-		TCP:         forwards,
+		StateDir:   strings.TrimSpace(stateDir),
+		HTTPS:      mode,
+		ControlURL: controlURL,
+		Tags:       tags,
+		TCP:        forwards,
+		Ephemeral:  ephemeral,
 	}
-	cfg.Ephemeral = &ephemeral
-	cfg.PrintURL = printURL
-
 	if cfg.StateDir == "" {
 		cfg.StateDir = defaultStateDir()
 	} else {
 		cfg.StateDir = expandHome(cfg.StateDir, getenv)
 	}
 
-	name, err := stableHostname(cfg.StateDir, hostname, appKey(serve, forwards))
+	name, err := stableHostname(cfg.StateDir, hostname, appKey(backendAddr, forwards))
 	if err != nil {
-		return nil, err
+		return nil, fatal(err)
 	}
 	cfg.Hostname = name
 
@@ -118,18 +133,51 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 	if authKeyFile != "" {
 		key, err := readAuthKeyFile(authKeyFile)
 		if err != nil {
-			return nil, err
+			return nil, fatal(err)
 		}
 		cfg.AuthKey = key
 	}
-	applyAuthKey(&cfg, getenv)
+	cfg.AuthKey = resolveAuthKey(cfg.AuthKey, getenv)
 
-	parsed, err := parseConfig(mustJSON(cfg))
+	if backendAddr == "" && len(cfg.TCP) == 0 {
+		return nil, fmt.Errorf("%w: backend_addr or at least one tcp forward is required", ErrConfig)
+	}
+	if backendAddr != "" {
+		if err := validateBackendAddr(backendAddr); err != nil {
+			return nil, err
+		}
+		// The CLI knows it will bind an HTTP listener, so the port collision
+		// is reported before a node is created. Serve repeats the check for
+		// library callers, where only the handler reveals it.
+		if err := validateTCPForwards(cfg.TCP, true); err != nil {
+			return nil, err
+		}
+	}
+
+	normalized, err := normalizeConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	return &cliConfig{Config: parsed, stateDirExplicit: stateDir != ""}, nil
+	return &cliConfig{
+		Config:           normalized,
+		BackendAddr:      backendAddr,
+		PrintURL:         printURL,
+		stateDirExplicit: stateDir != "",
+	}, nil
+}
+
+// normalizeBackendAddr lets a CLI caller write a bare port, which is what
+// "serve my local server" usually means.
+func normalizeBackendAddr(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if _, err := strconv.Atoi(raw); err == nil {
+		return net.JoinHostPort("127.0.0.1", raw)
+	}
+	return raw
 }
 
 // expandHome accepts `~/...` in a path flag, which is what a person types.
@@ -167,6 +215,28 @@ func defaultIdentityConfig() *IdentityConfig {
 		UserIDHeader:  "Tailscale-User-Id",
 		StripPrefixes: []string{"tailscale-"},
 	}
+}
+
+// resolveAuthKey applies the documented precedence for the key tssp passes to
+// tsnet: explicit first, then TS_AUTHKEY, then TS_AUTH_KEY. An empty key is
+// valid: tsnet then uses its remaining credential sources, including the
+// interactive login URL tssp publishes as a `login` event.
+func resolveAuthKey(explicit string, getenv func(string) string) string {
+	if explicit != "" {
+		return explicit
+	}
+	for _, name := range []string{"TS_AUTHKEY", "TS_AUTH_KEY"} {
+		if key := strings.TrimSpace(getenv(name)); key != "" {
+			return key
+		}
+	}
+	return ""
+}
+
+// applyAuthKey resolves the wire config's key in place before it is mapped to
+// the library Config.
+func applyAuthKey(cfg *WireConfig, getenv func(string) string) {
+	cfg.AuthKey = resolveAuthKey(cfg.AuthKey, getenv)
 }
 
 // tagList and forwardList exist so a repeated flag appends rather than
@@ -255,13 +325,3 @@ var (
 	errHelp    = errors.New("help requested")
 	errVersion = errors.New("version requested")
 )
-
-// mustJSON encodes a Config for the shared validation path. A failure here is a
-// programming error, not user input.
-func mustJSON(cfg Config) []byte {
-	data, err := json.Marshal(cfg)
-	if err != nil {
-		panic(err)
-	}
-	return data
-}

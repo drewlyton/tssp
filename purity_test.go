@@ -55,11 +55,7 @@ var bannedSelectors = map[string]string{
 // expectedViolations records the process-state references that still exist and
 // are scheduled to disappear. The extraction shrinks this map to empty; an
 // entry that outlives the change fails the test, and so does a new one.
-var expectedViolations = map[string][]string{
-	// Stage 1 replaces verboseLogs with Config.Verbose, which makes the CLI the
-	// only reader of TSSP_VERBOSE.
-	"node.go": {"os.Getenv"},
-}
+var expectedViolations = map[string][]string{}
 
 func TestLibraryFilesAvoidProcessState(t *testing.T) {
 	found := make(map[string][]string)

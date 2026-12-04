@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/mdp/qrterminal/v3"
 )
@@ -45,7 +46,10 @@ type errorEvent struct {
 // compact JSON object per line. Human-readable logging goes to stderr.
 //
 // Control re-reports the same auth URL while a node waits for authorization,
-// so login lines (and their QR rendering) are deduplicated by URL.
+// so login lines (and their QR rendering) are deduplicated by URL here as well
+// as on the Node. The Node's callback only fires once per distinct URL, but
+// direct callers and the contract tests hand the same URL to notifyAuthURL
+// more than once, and the wire contract requires one line per distinct URL.
 type emitter struct {
 	mu     sync.Mutex
 	enc    *json.Encoder
@@ -111,6 +115,25 @@ func (e *emitter) notifyAuthURL(url string) {
 
 func (e *emitter) error(message string) {
 	e.write(errorEvent{Event: "error", Message: message})
+}
+
+// runningEventFrom renders the snapshot the Node took in Up. The CLI uses
+// this from OnServing; runningEventFor is its status-view counterpart and the
+// two must stay byte-compatible.
+func runningEventFrom(running Running) runningEvent {
+	event := runningEvent{
+		Event:   "running",
+		URL:     running.URL,
+		DNSName: running.DNSName,
+		IPs:     running.IPs,
+		TLS:     running.TLS,
+		Tags:    running.Tags,
+		TCP:     tcpEvents(running.TCP),
+	}
+	if !running.KeyExpiry.IsZero() {
+		event.KeyExpiry = running.KeyExpiry.UTC().Format(time.RFC3339)
+	}
+	return event
 }
 
 // qrLines renders a half-block QR without ANSI colour, so a supervisor can

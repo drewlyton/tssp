@@ -37,14 +37,11 @@ func TestCLIBarePortBackendExpandsToLoopback(t *testing.T) {
 	if !cfg.HTTPEnabled() {
 		t.Error("HTTPEnabled() = false, want true")
 	}
-	if cfg.HTTPS != httpsAuto {
+	if cfg.HTTPS != HTTPSAuto {
 		t.Errorf("HTTPS = %q, want auto", cfg.HTTPS)
 	}
 	if !cfg.EphemeralNode() {
 		t.Error("EphemeralNode() = false, want true by default")
-	}
-	if cfg.QR {
-		t.Error("QR = true, want false on the CLI path")
 	}
 	if !cfg.PrintURL {
 		t.Error("PrintURL = false, want true by default")
@@ -62,7 +59,7 @@ func TestCLIExplicitHostnameWins(t *testing.T) {
 	if cfg.Hostname != "my-app" {
 		t.Errorf("Hostname = %q, want a sanitized label", cfg.Hostname)
 	}
-	if cfg.HTTPS != httpsOn {
+	if cfg.HTTPS != HTTPSOn {
 		t.Errorf("HTTPS = %q, want on", cfg.HTTPS)
 	}
 	if cfg.EphemeralNode() {
@@ -237,20 +234,53 @@ func TestCLIConfigSurvivesContractRoundTrip(t *testing.T) {
 		t.Fatal("--identity did not enable identity injection")
 	}
 
-	encoded, err := json.Marshal(cfg.Config)
+	// The CLI resolves into the library Config; the wire form is how the
+	// supervisor sends the same values, so round-tripping through it proves
+	// the two front ends still agree.
+	wire := WireConfig{
+		StateDir:    cfg.StateDir,
+		Hostname:    cfg.Hostname,
+		AuthKey:     cfg.AuthKey,
+		ControlURL:  cfg.ControlURL,
+		HTTPS:       cfg.HTTPS.String(),
+		BackendAddr: cfg.BackendAddr,
+		Tags:        cfg.Tags,
+		Ephemeral:   &cfg.Ephemeral,
+		PrintURL:    cfg.PrintURL,
+	}
+	for _, forward := range cfg.TCP {
+		wire.TCP = append(wire.TCP, wireTCPForward{ListenPort: forward.ListenPort, Target: forward.Target})
+	}
+	if cfg.Identity != nil {
+		wire.Identity = &wireIdentity{
+			LoginHeader:   cfg.Identity.LoginHeader,
+			NameHeader:    cfg.Identity.NameHeader,
+			UserIDHeader:  cfg.Identity.UserIDHeader,
+			SecretHeader:  cfg.Identity.SecretHeader,
+			Secret:        cfg.Identity.Secret,
+			StripPrefixes: cfg.Identity.StripPrefixes,
+			StripHeaders:  cfg.Identity.StripHeaders,
+		}
+	}
+
+	encoded, err := json.Marshal(wire)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	roundTripped, err := parseConfig(encoded)
+	decoded, err := ParseWireConfig(encoded)
 	if err != nil {
-		t.Fatalf("parseConfig: %v", err)
+		t.Fatalf("ParseWireConfig: %v", err)
+	}
+	roundTripped, err := normalizeConfig(decoded.Config())
+	if err != nil {
+		t.Fatalf("normalizeConfig: %v", err)
 	}
 
-	if roundTripped.BackendAddr != cfg.BackendAddr ||
+	if decoded.BackendAddr != cfg.BackendAddr ||
 		roundTripped.Hostname != cfg.Hostname ||
 		roundTripped.HTTPS != cfg.HTTPS ||
-		roundTripped.EphemeralNode() != cfg.EphemeralNode() ||
-		roundTripped.PrintURL != cfg.PrintURL ||
+		roundTripped.Ephemeral != cfg.Ephemeral ||
+		decoded.PrintURL != cfg.PrintURL ||
 		len(roundTripped.TCP) != len(cfg.TCP) ||
 		roundTripped.Identity == nil {
 		t.Errorf("round trip lost config: %#v -> %#v", cfg.Config, roundTripped)

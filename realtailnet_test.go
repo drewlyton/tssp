@@ -14,10 +14,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -42,18 +40,7 @@ func TestRealTailnet(t *testing.T) {
 	}
 	httpsMode := os.Getenv("TSSP_TEST_HTTPS")
 	if httpsMode == "" {
-		httpsMode = httpsAuto
-	}
-
-	rawConfig, err := json.Marshal(map[string]any{
-		"state_dir":    t.TempDir(),
-		"hostname":     hostname,
-		"auth_key":     authKey,
-		"https":        httpsMode,
-		"backend_addr": "127.0.0.1:1", // replaced below once the backend is up
-	})
-	if err != nil {
-		t.Fatalf("marshal config: %v", err)
+		httpsMode = HTTPSAuto.String()
 	}
 
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -63,84 +50,80 @@ func TestRealTailnet(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	var config map[string]any
-	if err := json.Unmarshal(rawConfig, &config); err != nil {
-		t.Fatalf("decode config: %v", err)
+	served := make(chan Running, 1)
+	cfg := WireConfig{
+		StateDir:    t.TempDir(),
+		Hostname:    hostname,
+		AuthKey:     authKey,
+		HTTPS:       httpsMode,
+		BackendAddr: strings.TrimPrefix(backend.URL, "http://"),
+	}.Config()
+	cfg.OnServing = func(running Running) {
+		served <- running
 	}
-	config["backend_addr"] = strings.TrimPrefix(backend.URL, "http://")
-	rawConfig, _ = json.Marshal(config)
 
-	cfg, err := parseConfig(rawConfig)
+	node, err := New(cfg)
 	if err != nil {
-		t.Fatalf("parseConfig: %v", err)
+		t.Fatalf("New: %v", err)
 	}
-	t.Logf("node %q in %s, https=%s", cfg.Hostname, cfg.NodeDir(), cfg.HTTPS)
-
-	server := newTailscaleServer(cfg, t.Logf)
-	if os.Getenv("TSSP_TEST_VERBOSE") != "" {
-		server.Logf = t.Logf
-	}
-	defer server.Close()
-	if err := server.Start(); err != nil {
-		t.Fatalf("start tsnet: %v", err)
-	}
+	defer node.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	status, err := server.Up(ctx)
-	if err != nil {
+	if err := node.Up(ctx); err != nil {
 		t.Fatalf("connect to tailnet: %v", err)
 	}
-	if status.Self == nil || status.Self.DNSName == "" {
-		t.Fatalf("status has no self DNS name: %+v", status.Self)
+	dnsName := node.DNSName()
+	if dnsName == "" {
+		t.Fatalf("node came up without a DNS name: %+v", node.IPs())
 	}
-	dnsName := strings.TrimSuffix(status.Self.DNSName, ".")
-	t.Logf("node came up as %s (%v)", dnsName, status.TailscaleIPs)
+	t.Logf("node came up as %s (%v), https=%s", dnsName, node.IPs(), cfg.HTTPS)
 
-	backendURL, err := parseBackend(backend.URL)
+	backendURL, err := url.Parse(backend.URL)
 	if err != nil {
 		t.Fatalf("parse backend URL: %v", err)
 	}
-	handler := newProxyHandler(proxyConfig{Backend: backendURL, Logf: t.Logf})
+	handler := proxyHandler(proxyConfig{Target: backendURL, Logf: t.Logf})
 
-	// Exercise the real plan -> bind -> running path, not a hand-built
+	// Exercise the real Up -> Serve -> OnServing path, not a hand-built
 	// listener that bypasses it.
-	var out bytes.Buffer
-	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
-	defer servers.shutdown()
-	relay := newTCPRelay(t.Logf)
-	defer relay.shutdown(time.Second)
-	if err := bindAndReport(server, servers, relay, cfg, status, handler, newEmitter(&out, false)); err != nil {
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- node.Serve(ctx, handler)
+	}()
+
+	var running Running
+	select {
+	case running = <-served:
+	case err := <-serveErr:
 		t.Fatalf("serve: %v", err)
 	}
-
-	event := decodeRunningEvent(t, &out)
-	if !strings.Contains(event.URL, dnsName) {
-		t.Fatalf("running event = %+v, want URL for %s", event, dnsName)
+	if !strings.Contains(running.URL, dnsName) {
+		t.Fatalf("running = %+v, want URL for %s", running, dnsName)
 	}
-	t.Logf("emitted: %+v", event)
+	t.Logf("emitted: %+v", running)
 
 	port := "80"
 	scheme := "http"
-	if event.TLS {
+	if running.TLS {
 		port = "443"
 		scheme = "https"
 	}
 
-	if len(status.TailscaleIPs) == 0 {
+	if len(node.IPs()) == 0 {
 		t.Fatal("status has no tailnet IP to dial")
 	}
-	ip := status.TailscaleIPs[0]
+	ip := node.IPs()[0]
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return server.Dial(ctx, network, net.JoinHostPort(ip.String(), port))
+			return node.server.Dial(ctx, network, net.JoinHostPort(ip, port))
 		},
 		// The transport default is 10s. The first TLS handshake can include
 		// ACME issuance, which is slower than a normal handshake.
 		TLSHandshakeTimeout: 2 * time.Minute,
 	}
-	if event.TLS {
+	if running.TLS {
 		transport.TLSClientConfig = &tls.Config{ServerName: dnsName}
 	}
 	// The first HTTPS request can block while tsnet performs the DNS-01
@@ -177,10 +160,10 @@ func TestRealTailnet(t *testing.T) {
 		t.Errorf("X-Forwarded-Proto = %q, want %q", got, scheme)
 	}
 
-	if event.TLS {
+	if running.TLS {
 		redirectTransport := &http.Transport{
 			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				return server.Dial(ctx, network, net.JoinHostPort(ip.String(), "80"))
+				return node.server.Dial(ctx, network, net.JoinHostPort(ip, "80"))
 			},
 		}
 		redirectClient := &http.Client{
@@ -206,8 +189,9 @@ func TestRealTailnet(t *testing.T) {
 			t.Errorf("Location = %q, want %q", redirectResponse.Header.Get("Location"), want)
 		}
 	}
-}
 
-func parseBackend(raw string) (*url.URL, error) {
-	return url.Parse(raw)
+	cancel()
+	if err := <-serveErr; err != nil {
+		t.Errorf("serve: %v", err)
+	}
 }

@@ -227,7 +227,7 @@ func TestHTTPProxyStillWorksAlongsideTCP(t *testing.T) {
 	defer backend.Close()
 
 	backendURL := mustParseURL(t, backend.URL)
-	handler := newProxyHandler(proxyConfig{Backend: backendURL, Logf: t.Logf})
+	handler := proxyHandler(proxyConfig{Target: backendURL, Logf: t.Logf})
 	proxy := httptest.NewServer(handler)
 	defer proxy.Close()
 
@@ -250,8 +250,8 @@ func TestLockExcludesASecondProcess(t *testing.T) {
 		t.Fatalf("first acquire: %v", err)
 	}
 
-	if _, err := acquireStateLock(dir); !errors.Is(err, errNodeDirLocked) {
-		t.Fatalf("second acquire error = %v, want errNodeDirLocked", err)
+	if _, err := acquireStateLock(dir); !errors.Is(err, ErrLocked) {
+		t.Fatalf("second acquire error = %v, want ErrLocked", err)
 	}
 
 	first.release()
