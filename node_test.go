@@ -2,14 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -246,25 +248,52 @@ func decodeRunningEvent(t *testing.T, buf *bytes.Buffer) runningEvent {
 	return event
 }
 
+// testServingNode wires the bind path to a fake tailnet, with the plan and
+// identity snapshot Up would have produced.
+func testServingNode(t *testing.T, cfg Config, tn tailnetListener, status *ipnstate.Status) (*Node, *bytes.Buffer) {
+	t.Helper()
+
+	plan, err := planHTTPS(cfg.HTTPS, status)
+	if err != nil {
+		t.Fatalf("planHTTPS: %v", err)
+	}
+	running, err := runningFromStatus(status, plan.TLS, cfg.TCP)
+	if err != nil {
+		t.Fatalf("runningFromStatus: %v", err)
+	}
+
+	var out bytes.Buffer
+	cfg.OnServing = func(running Running) {
+		newEmitter(&out, false).write(runningEventFrom(running))
+	}
+
+	node := &Node{
+		cfg:     cfg,
+		logf:    t.Logf,
+		listen:  tn,
+		plan:    plan,
+		running: running,
+		servers: &httpServers{logf: t.Logf, errs: make(chan error, 1)},
+		relay:   newTCPRelay(t.Logf),
+	}
+	t.Cleanup(func() {
+		node.servers.shutdown()
+		node.relay.shutdown(time.Second)
+	})
+	return node, &out
+}
+
 func TestServeBindsHTTPSAndRedirectBeforeRunning(t *testing.T) {
 	fake := &fakeTailnet{}
 	status := syntheticStatus(true, []string{"preview.tailnet.ts.net"})
 	status.Self = &ipnstate.PeerStatus{DNSName: "preview.tailnet.ts.net."}
-	var out bytes.Buffer
 
-	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
-	defer servers.shutdown()
-
-	relay := newTCPRelay(t.Logf)
-	defer relay.shutdown(time.Second)
-	cfg := Config{HTTPS: httpsAuto, BackendAddr: "127.0.0.1:4000"}
-
-	err := bindAndReport(fake, servers, relay, cfg, status, http.NotFoundHandler(), newEmitter(&out, false))
-	if err != nil {
+	node, out := testServingNode(t, Config{HTTPS: HTTPSAuto}, fake, status)
+	if err := node.bindHTTP(fake, http.NotFoundHandler()); err != nil {
 		t.Fatalf("serve: %v", err)
 	}
 
-	event := decodeRunningEvent(t, &out)
+	event := decodeRunningEvent(t, out)
 	if !event.TLS || event.URL != "https://preview.tailnet.ts.net" {
 		t.Errorf("event = %+v, want TLS on the MagicDNS name", event)
 	}
@@ -279,20 +308,13 @@ func TestServeUsesPlainHTTPWhenTLSIsOff(t *testing.T) {
 	fake := &fakeTailnet{}
 	status := syntheticStatus(true, []string{"preview.tailnet.ts.net"})
 	status.Self = &ipnstate.PeerStatus{DNSName: "preview.tailnet.ts.net."}
-	var out bytes.Buffer
 
-	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
-	defer servers.shutdown()
-
-	relay := newTCPRelay(t.Logf)
-	defer relay.shutdown(time.Second)
-	cfg := Config{HTTPS: httpsOff, BackendAddr: "127.0.0.1:4000"}
-
-	if err := bindAndReport(fake, servers, relay, cfg, status, http.NotFoundHandler(), newEmitter(&out, false)); err != nil {
+	node, out := testServingNode(t, Config{HTTPS: HTTPSOff}, fake, status)
+	if err := node.bindHTTP(fake, http.NotFoundHandler()); err != nil {
 		t.Fatalf("serve: %v", err)
 	}
 
-	event := decodeRunningEvent(t, &out)
+	event := decodeRunningEvent(t, out)
 	if event.TLS || event.URL != "http://preview.tailnet.ts.net" {
 		t.Errorf("event = %+v, want plain HTTP", event)
 	}
@@ -306,17 +328,14 @@ func TestServeHTTPSOnWithoutTLSIsFatalAndBindsNothing(t *testing.T) {
 	status := syntheticStatus(false, nil)
 	status.Self = &ipnstate.PeerStatus{DNSName: "preview.tailnet.ts.net."}
 
-	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
-	relay := newTCPRelay(t.Logf)
-	defer relay.shutdown(time.Second)
-	cfg := Config{HTTPS: httpsOn, BackendAddr: "127.0.0.1:4000"}
-
-	err := bindAndReport(fake, servers, relay, cfg, status, http.NotFoundHandler(), newEmitter(io.Discard, false))
+	// Up resolves the plan before Serve binds, so the failure happens without
+	// touching a listener at all.
+	_, err := planHTTPS(HTTPSOn, status)
 	if err == nil {
-		t.Fatal("serve succeeded, want a fatal HTTPS error")
+		t.Fatal("planHTTPS succeeded, want a fatal HTTPS error")
 	}
-	if !isFatal(err) || !errors.Is(err, errHTTPSUnavailable) {
-		t.Errorf("error = %v, want fatal errHTTPSUnavailable", err)
+	if !isFatal(err) || !errors.Is(err, ErrHTTPSUnavailable) {
+		t.Errorf("error = %v, want fatal ErrHTTPSUnavailable", err)
 	}
 	if calls := fake.Calls(); len(calls) != 0 {
 		t.Errorf("listen calls = %v, want none before the HTTPS check", calls)
@@ -327,14 +346,9 @@ func TestServeBindFailureIsRetryableAndReportsNoRunning(t *testing.T) {
 	fake := &fakeTailnet{failNext: true}
 	status := syntheticStatus(true, []string{"preview.tailnet.ts.net"})
 	status.Self = &ipnstate.PeerStatus{DNSName: "preview.tailnet.ts.net."}
-	var out bytes.Buffer
 
-	servers := &httpServers{logf: t.Logf, errs: make(chan error, 1)}
-	relay := newTCPRelay(t.Logf)
-	defer relay.shutdown(time.Second)
-	cfg := Config{HTTPS: httpsAuto, BackendAddr: "127.0.0.1:4000"}
-
-	err := bindAndReport(fake, servers, relay, cfg, status, http.NotFoundHandler(), newEmitter(&out, false))
+	node, out := testServingNode(t, Config{HTTPS: HTTPSAuto}, fake, status)
+	err := node.bindHTTP(fake, http.NotFoundHandler())
 	if err == nil {
 		t.Fatal("serve succeeded, want a bind error")
 	}
@@ -413,21 +427,19 @@ func TestServerErrorLogDropsTLSHandshakeNoise(t *testing.T) {
 	}
 
 	// Unset: a scanner or an aborted handshake must not look like a failure.
-	t.Setenv("TSSP_VERBOSE", "")
-	serverErrorLog(logf).Printf("http: TLS handshake error from 1.2.3.4:5678: i/o timeout")
+	serverErrorLog(logf, false).Printf("http: TLS handshake error from 1.2.3.4:5678: i/o timeout")
 	if len(lines) != 0 {
 		t.Fatalf("logged %q, want handshake noise dropped", lines)
 	}
 
 	// Anything else from the standard library is a real signal and stays.
-	serverErrorLog(logf).Printf("http: panic serving 100.64.0.2: accept: too many open files")
+	serverErrorLog(logf, false).Printf("http: panic serving 100.64.0.2: accept: too many open files")
 	if len(lines) != 1 || !strings.Contains(lines[0], "too many open files") {
 		t.Fatalf("lines = %q, want the non-handshake diagnostic", lines)
 	}
 
-	// TSSP_VERBOSE=1 keeps them for debugging a real handshake problem.
-	t.Setenv("TSSP_VERBOSE", "1")
-	serverErrorLog(logf).Printf("http: TLS handshake error from 1.2.3.4:5678: i/o timeout")
+	// Config.Verbose keeps them for debugging a real handshake problem.
+	serverErrorLog(logf, true).Printf("http: TLS handshake error from 1.2.3.4:5678: i/o timeout")
 	if len(lines) != 2 || !strings.Contains(lines[1], "TLS handshake error") {
 		t.Fatalf("lines = %q, want the handshake line when verbose", lines)
 	}
@@ -481,15 +493,12 @@ func TestWarnUnappliedTags(t *testing.T) {
 }
 
 func TestNodeRequestsConfiguredTags(t *testing.T) {
-	cfg, err := parseConfig([]byte(`{
+	cfg := mustParseConfig(t, `{
 		"state_dir":"/tmp/tssp",
 		"hostname":"dev-preview",
 		"tags":["dev-preview"],
 		"backend_addr":"127.0.0.1:3000"
-	}`))
-	if err != nil {
-		t.Fatalf("parseConfig: %v", err)
-	}
+	}`)
 
 	server := newTailscaleServer(cfg, func(string, ...any) {})
 	// AdvertiseTags becomes Hostinfo.RequestTags, which is how control learns
@@ -501,5 +510,165 @@ func TestNodeRequestsConfiguredTags(t *testing.T) {
 	// The unkeyed case is the reason this exists: no key, still tagged.
 	if server.AuthKey != "" {
 		t.Errorf("AuthKey = %q, want the interactive-login path", server.AuthKey)
+	}
+}
+
+func TestNewValidatesWithoutTouchingTheDisk(t *testing.T) {
+	if _, err := New(Config{}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("New without a state dir error = %v, want ErrConfig", err)
+	}
+
+	stateDir := t.TempDir()
+	port := 5432
+	if _, err := New(Config{
+		StateDir: stateDir,
+		TCP: []TCPForward{
+			{ListenPort: port, Target: "127.0.0.1:5432"},
+			{ListenPort: port, Target: "127.0.0.1:6000"},
+		},
+	}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("New with duplicate TCP ports error = %v, want ErrConfig", err)
+	}
+
+	node, err := New(Config{StateDir: stateDir, Hostname: "My App"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if node.Hostname() != "my-app" {
+		t.Errorf("Hostname = %q, want sanitized my-app", node.Hostname())
+	}
+	if node.StateDir() != stateDir {
+		t.Errorf("StateDir = %q, want %q", node.StateDir(), stateDir)
+	}
+	// New is pure: deriving the node directory is not the same as creating it.
+	if _, err := os.Stat(filepath.Join(stateDir, "my-app")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("New created the node directory: %v", err)
+	}
+}
+
+func TestServeRequiresUpAndOneHandler(t *testing.T) {
+	node, err := New(Config{StateDir: t.TempDir(), Hostname: "preview"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer node.Close()
+
+	if err := node.Serve(context.Background(), nil); !errors.Is(err, ErrConfig) {
+		t.Errorf("Serve(nil) error = %v, want ErrConfig", err)
+	}
+	if err := node.Serve(context.Background(), http.NotFoundHandler()); !errors.Is(err, ErrNotUp) {
+		t.Errorf("Serve before Up error = %v, want ErrNotUp", err)
+	}
+	if err := node.ServeTCP(context.Background()); !errors.Is(err, ErrNoTCPForwards) {
+		t.Errorf("ServeTCP without forwards error = %v, want ErrNoTCPForwards", err)
+	}
+}
+
+func TestCloseIsIdempotentAndEndsTheNode(t *testing.T) {
+	node, err := New(Config{StateDir: t.TempDir(), Hostname: "preview"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	if err := node.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := node.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if err := node.Up(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Errorf("Up after Close error = %v, want ErrClosed", err)
+	}
+}
+
+func TestOnLoginURLFiresOncePerDistinctURL(t *testing.T) {
+	var got []string
+	node, err := New(Config{
+		StateDir: t.TempDir(),
+		Hostname: "preview",
+		OnLoginURL: func(url string) {
+			got = append(got, url)
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	node.publishAuthURL("https://login.tailscale.com/a/one")
+	node.publishAuthURL("https://login.tailscale.com/a/one")
+	node.publishAuthURL("")
+	node.publishAuthURL("https://login.tailscale.com/a/two")
+	// A URL that reappears after another one is still the same distinct URL.
+	node.publishAuthURL("https://login.tailscale.com/a/one")
+
+	if len(got) != 2 || got[0] != "https://login.tailscale.com/a/one" || got[1] != "https://login.tailscale.com/a/two" {
+		t.Errorf("callback urls = %v, want one call per distinct URL", got)
+	}
+}
+
+func TestExitStatusMapsErrorValues(t *testing.T) {
+	for _, err := range []error{ErrConfig, ErrLocked, ErrHTTPSUnavailable, ErrAuthRejected} {
+		if got := exitStatusFor(err); got != exitFatal {
+			t.Errorf("exitStatusFor(%v) = %d, want %d", err, got, exitFatal)
+		}
+	}
+	for _, err := range []error{ErrNotUp, ErrNoTCPForwards, ErrAlreadyServing, ErrClosed, errors.New("listener died")} {
+		if got := exitStatusFor(err); got != exitRetry {
+			t.Errorf("exitStatusFor(%v) = %d, want %d", err, got, exitRetry)
+		}
+	}
+}
+
+func TestServeTCPBindsForwardsAndReportsOnce(t *testing.T) {
+	fake := &fakeTailnet{}
+	status := syntheticStatus(true, []string{"db.tailnet.ts.net"})
+	status.Self = &ipnstate.PeerStatus{DNSName: "db.tailnet.ts.net."}
+
+	forwards := []TCPForward{{ListenPort: 5432, Target: "127.0.0.1:5432"}}
+	var served Running
+	cfg := Config{
+		StateDir: t.TempDir(),
+		Hostname: "db",
+		TCP:      forwards,
+		OnServing: func(running Running) {
+			served = running
+		},
+	}
+	plan, err := planHTTPS(HTTPSAuto, status)
+	if err != nil {
+		t.Fatalf("planHTTPS: %v", err)
+	}
+	running, err := runningFromStatus(status, plan.TLS, forwards)
+	if err != nil {
+		t.Fatalf("runningFromStatus: %v", err)
+	}
+
+	node := &Node{
+		cfg:     cfg,
+		logf:    t.Logf,
+		listen:  fake,
+		plan:    plan,
+		running: running,
+		up:      true,
+		servers: &httpServers{logf: t.Logf, errs: make(chan error, 1)},
+		relay:   newTCPRelay(t.Logf),
+	}
+	defer node.servers.shutdown()
+	defer node.relay.shutdown(time.Second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := node.ServeTCP(ctx); err != nil {
+		t.Fatalf("ServeTCP: %v", err)
+	}
+
+	if len(served.TCP) != 1 || served.TCP[0].ListenPort != 5432 {
+		t.Errorf("OnServing running = %+v, want the TCP forward", served)
+	}
+	if calls := fake.Calls(); len(calls) != 1 || calls[0] != ":5432" {
+		t.Errorf("listen calls = %v, want [:5432]", calls)
+	}
+	if err := node.beginServing(); !errors.Is(err, ErrAlreadyServing) {
+		t.Errorf("second serve error = %v, want ErrAlreadyServing", err)
 	}
 }

@@ -7,12 +7,12 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
-	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"tailscale.com/client/local"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tsnet"
@@ -48,9 +48,108 @@ const (
 
 type logger = func(format string, args ...any)
 
+var (
+	// ErrNotUp means Serve ran before Up succeeded.
+	ErrNotUp = errors.New("node is not up; call Up first")
+
+	// ErrNoTCPForwards means ServeTCP had nothing to bind. It is a caller
+	// mistake, not a node failure.
+	ErrNoTCPForwards = errors.New("no TCP forwards configured")
+
+	// ErrAlreadyServing covers a second Serve or ServeTCP call.
+	ErrAlreadyServing = errors.New("node is already serving")
+
+	// ErrClosed means the node has been closed and cannot be used again.
+	ErrClosed = errors.New("node is closed")
+
+	// ErrAuthRejected marks a terminal control failure: a rejected or expired
+	// key, or a policy that forbids the node. Retrying repeats it.
+	ErrAuthRejected = errors.New("auth rejected")
+
+	errNoUserProfile = errors.New("tailscale peer has no user profile")
+)
+
+// Running is the node identity and listen surface, snapshotted once the node
+// is Running. It carries what a caller needs to advertise the node without
+// holding a tailscale status view.
+type Running struct {
+	// URL is the HTTP URL, empty for a TCP-only node.
+	URL       string
+	DNSName   string
+	IPs       []string
+	TLS       bool
+	Tags      []string
+	KeyExpiry time.Time
+	TCP       []TCPForward
+}
+
+// UserIdentity is the tailnet peer behind a request, reduced to the fields a
+// backend needs. It is the only identity value that crosses the proxy seam.
+type UserIdentity struct {
+	LoginName   string
+	DisplayName string
+	UserID      int64
+}
+
+// Node is one Tailscale node and the listeners bound to it. Create it with
+// New, bring it up with Up, then call exactly one of Serve or ServeTCP.
+type Node struct {
+	cfg  Config
+	logf logger
+
+	// Set by Up and read by the accessors and Serve.
+	server       *tsnet.Server
+	client       *local.Client
+	listen       tailnetListener
+	lock         *stateLock
+	running      Running
+	plan         listenerPlan
+	tagsMismatch []string
+	servers      *httpServers
+	relay        *tcpRelay
+
+	// The watcher owns connectErr once Up returns. A terminal error after the
+	// node is up is recorded for Serve to return.
+	watchCancel   context.CancelFunc
+	watchDone     chan struct{}
+	connectErr    chan error
+	backendErr    error
+	backendFailed chan struct{}
+	loginURLs     map[string]struct{}
+
+	mu     sync.Mutex
+	up     bool
+	served bool
+	closed bool
+	done   chan struct{}
+}
+
+// New normalizes and validates a Config without touching the disk, the
+// network, or the environment. No node directory is created here; Up does
+// that after validation has passed.
+func New(cfg Config) (*Node, error) {
+	normalized, err := normalizeConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	logf := normalized.Logf
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+
+	return &Node{
+		cfg:           normalized,
+		logf:          logf,
+		done:          make(chan struct{}),
+		backendFailed: make(chan struct{}),
+		loginURLs:     make(map[string]struct{}),
+	}, nil
+}
+
 func newTailscaleServer(cfg Config, logf logger) *tsnet.Server {
 	server := &tsnet.Server{
-		Dir:        cfg.NodeDir(),
+		Dir:        nodeDir(cfg),
 		Hostname:   cfg.Hostname,
 		AuthKey:    cfg.AuthKey,
 		ControlURL: cfg.ControlURL,
@@ -60,7 +159,7 @@ func newTailscaleServer(cfg Config, logf logger) *tsnet.Server {
 		// login. A refusal is silent, so warnUnappliedTags reports it once the
 		// netmap says what was actually applied.
 		AdvertiseTags: cfg.Tags,
-		Ephemeral:     cfg.EphemeralNode(),
+		Ephemeral:     cfg.Ephemeral,
 		// UserLogf carries the interactive auth URL and status updates. Logf
 		// is tsnet's verbose backend debug and would drown the supervisor log.
 		UserLogf: logf,
@@ -68,72 +167,65 @@ func newTailscaleServer(cfg Config, logf logger) *tsnet.Server {
 	return server
 }
 
-// run owns the single node for the process lifetime: it publishes auth URLs,
-// starts the listeners once the node is running, and keeps watching status so
-// a node removed from the tailnet prints a fresh login URL.
-func run(ctx context.Context, cfg Config, out *emitter, logf logger) error {
-	lock, err := acquireStateLock(cfg.NodeDir())
-	if err != nil {
-		// A second process on one node directory would corrupt
-		// tailscaled.state, so this stops instead of racing.
-		return fatal(err)
+// Up creates the state directory, takes the per-node lock, starts tsnet, waits
+// for the node to reach Running, resolves the HTTPS plan, and snapshots the
+// identity Serve will advertise. It returns once the node is usable; Serve
+// binds afterwards so a caller can read the DNS name before advertising it.
+func (n *Node) Up(ctx context.Context) error {
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return ErrClosed
 	}
-	defer lock.release()
+	if n.up {
+		n.mu.Unlock()
+		return nil
+	}
+	n.mu.Unlock()
 
-	server := newTailscaleServer(cfg, logf)
+	lock, err := acquireStateLock(nodeDir(n.cfg))
+	if err != nil {
+		if errors.Is(err, ErrLocked) {
+			return err
+		}
+		// A state directory that cannot be created is an environment problem
+		// a restart repeats, so it keeps the configuration exit status.
+		return classify(ErrConfig, err)
+	}
+	n.lock = lock
+
+	server := newTailscaleServer(n.cfg, n.logf)
+	n.server = server
 	if err := server.Start(); err != nil {
 		// A start failure is local setup: an unusable state directory, a
 		// missing log policy, or a backend initialization failure. Restarting
 		// repeats most of these until the environment is fixed, so report a
 		// configuration error instead of hot-looping.
-		return fatal(fmt.Errorf("start tsnet: %w", err))
+		return classify(ErrConfig, fmt.Errorf("start tsnet: %w", err))
 	}
 
 	client, err := server.LocalClient()
 	if err != nil {
-		server.Close()
 		return fmt.Errorf("tsnet local client: %w", err)
 	}
+	n.client = client
+	n.listen = server
 
-	var backend *url.URL
-	if cfg.HTTPEnabled() {
-		backend, err = url.Parse("http://" + cfg.BackendAddr)
-		if err != nil {
-			server.Close()
-			return fatal(fmt.Errorf("backend address: %w", err))
-		}
+	n.servers = &httpServers{
+		logf:    n.logf,
+		verbose: n.cfg.Verbose,
+		errs:    make(chan error, 1),
 	}
-
-	relay := newTCPRelay(logf)
-	servers := &httpServers{logf: logf, errs: make(chan error, 1)}
-	defer func() {
-		servers.shutdown()
-		relay.shutdown(shutdownTimeout)
-		// No logout: closing the listeners and the server lets an ephemeral
-		// node be reaped by control, and a quick restart with the same Dir
-		// reuses its name and URL.
-		server.Close()
-	}()
-
-	var handler http.Handler
-	if backend != nil {
-		handler = newProxyHandler(proxyConfig{
-			Backend:  backend,
-			Identity: cfg.Identity,
-			WhoIs:    client.WhoIs,
-			Logf:     logf,
-		})
-	}
+	n.relay = newTCPRelay(n.logf)
 
 	// Up blocks until the node is authorized; a terminal backend error is only
 	// visible here, so the status poll alone is not enough.
-	connectErr := make(chan error, 1)
+	n.connectErr = make(chan error, 1)
 	go func() {
 		_, err := server.Up(ctx)
-		connectErr <- err
+		n.connectErr <- err
 	}()
 
-	started := false
 	startedAt := time.Now()
 	lastState := ""
 	var lastWarn time.Time
@@ -146,21 +238,15 @@ func run(ctx context.Context, cfg Config, out *emitter, logf logger) error {
 		case <-ctx.Done():
 			return nil
 
-		case err := <-connectErr:
-			connectErr = nil
+		case err := <-n.connectErr:
+			n.connectErr = nil
 			if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 				// Up only returns once the backend gives up: a rejected or
 				// expired auth key, a control server that refuses the node, or
 				// a tailnet policy that forbids it. None of those fix
 				// themselves, so stop rather than restart-loop.
-				return connectError(cfg, err)
+				return connectError(n.cfg, err)
 			}
-
-		case err := <-servers.errs:
-			return err
-
-		case err := <-relay.errs:
-			return err
 
 		case <-poll.C:
 			poll.Reset(statusPollInterval)
@@ -170,36 +256,38 @@ func run(ctx context.Context, cfg Config, out *emitter, logf logger) error {
 				if ctx.Err() != nil {
 					return nil
 				}
-				logf("tssp: status: %v", err)
+				n.logf("tssp: status: %v", err)
 				continue
 			}
 
-			out.notifyAuthURL(status.AuthURL)
+			n.publishAuthURL(status.AuthURL)
 
-			if !started {
-				if msg, warn := controlWarning(status, startedAt, lastState, lastWarn, time.Now()); warn {
-					logf("%s", msg)
-					lastState = status.BackendState
-					lastWarn = time.Now()
-				}
+			if msg, warn := controlWarning(status, startedAt, lastState, lastWarn, time.Now()); warn {
+				n.logf("%s", msg)
+				lastState = status.BackendState
+				lastWarn = time.Now()
 			}
 
-			if started || status.BackendState != ipn.Running.String() {
+			if status.BackendState != ipn.Running.String() {
 				continue
 			}
-			// Report a refusal before binding, so it reaches the operator
-			// alongside the URL rather than after they have shared it.
-			if msg := warnUnappliedTags(cfg.Tags, status); msg != "" {
-				logf("%s", msg)
+
+			// Report a refusal before deciding anything else, so it reaches the
+			// operator alongside the URL rather than after they have shared it.
+			n.tagsMismatch = unappliedTags(n.cfg.Tags, status)
+			if msg := tagMismatchWarning(n.tagsMismatch, status); msg != "" {
+				n.logf("%s", msg)
 			}
-			if err := bindAndReport(server, servers, relay, cfg, status, handler, out); err != nil {
-				// A missing HTTPS toggle can be a netmap snapshot that is still
-				// catching up. Keep polling for a short grace period before
-				// treating `https: on` as an unfixable configuration error.
-				if errors.Is(err, errHTTPSUnavailable) {
+
+			// A missing HTTPS toggle can be a netmap snapshot that is still
+			// catching up. Keep polling for a short grace period before
+			// treating `https: on` as an unfixable configuration error.
+			plan, err := planHTTPS(n.cfg.HTTPS, status)
+			if err != nil {
+				if errors.Is(err, ErrHTTPSUnavailable) {
 					if httpsUnavailableSince.IsZero() {
 						httpsUnavailableSince = time.Now()
-						logf("tssp: %v; waiting up to %s for the netmap", err, httpsOnGrace)
+						n.logf("tssp: %v; waiting up to %s for the netmap", err, httpsOnGrace)
 					}
 					if time.Since(httpsUnavailableSince) < httpsOnGrace {
 						continue
@@ -207,12 +295,307 @@ func run(ctx context.Context, cfg Config, out *emitter, logf logger) error {
 				}
 				return err
 			}
-			started = true
+
+			running, err := runningFromStatus(status, plan.TLS, n.cfg.TCP)
+			if err != nil {
+				return err
+			}
+			if plan.Warning != "" {
+				n.logf("%s", plan.Warning)
+			}
+
+			n.plan = plan
+			n.running = running
+			n.mu.Lock()
+			n.up = true
+			n.mu.Unlock()
+			n.startWatcher()
+			return nil
 		}
 	}
 }
 
-// tailnetListener is the subset of *tsnet.Server that serve needs. Tests
+func (n *Node) startWatcher() {
+	ctx, cancel := context.WithCancel(context.Background())
+	n.watchCancel = cancel
+	n.watchDone = make(chan struct{})
+	go n.watch(ctx)
+}
+
+// watch keeps the login URL current and turns a terminal backend error after
+// Up into one Serve can return. It outlives Up's context on purpose: Up may be
+// called with a short setup context, while the node keeps running.
+func (n *Node) watch(ctx context.Context) {
+	defer close(n.watchDone)
+
+	ticker := time.NewTicker(statusPollInterval)
+	defer ticker.Stop()
+
+	connectErr := n.connectErr
+	for {
+		select {
+		case <-ctx.Done():
+			return
+
+		case err, ok := <-connectErr:
+			connectErr = nil
+			if !ok || err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				continue
+			}
+			n.mu.Lock()
+			n.backendErr = connectError(n.cfg, err)
+			n.mu.Unlock()
+			close(n.backendFailed)
+			return
+
+		case <-ticker.C:
+			status, err := n.client.StatusWithoutPeers(ctx)
+			if err != nil {
+				if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+					return
+				}
+				n.logf("tssp: status: %v", err)
+				continue
+			}
+			n.publishAuthURL(status.AuthURL)
+		}
+	}
+}
+
+// publishAuthURL deduplicates at the node, so a callback sees one call per
+// distinct URL even though control re-reports it while a login is pending.
+func (n *Node) publishAuthURL(url string) {
+	if url == "" {
+		return
+	}
+
+	n.mu.Lock()
+	if n.loginURLs == nil {
+		n.loginURLs = make(map[string]struct{})
+	}
+	if _, seen := n.loginURLs[url]; seen {
+		n.mu.Unlock()
+		return
+	}
+	n.loginURLs[url] = struct{}{}
+	onLoginURL := n.cfg.OnLoginURL
+	n.mu.Unlock()
+
+	if onLoginURL != nil {
+		onLoginURL(url)
+	}
+}
+
+// Serve binds the HTTP listener described by the plan Up resolved, plus every
+// configured TCP forward, then reports Running and blocks. A nil handler is a
+// configuration error rather than a request for ServeTCP.
+func (n *Node) Serve(ctx context.Context, handler http.Handler) error {
+	if handler == nil {
+		return fmt.Errorf("%w: a nil handler requests no HTTP listener; use ServeTCP", ErrConfig)
+	}
+	if err := n.requireUp(); err != nil {
+		return err
+	}
+	// The HTTP listener owns 80 and 443. Up deliberately does not check this:
+	// a TCP-only node may publish them, and only Serve knows a handler exists.
+	if err := validateTCPForwards(n.cfg.TCP, true); err != nil {
+		return err
+	}
+	if err := n.beginServing(); err != nil {
+		return err
+	}
+	if err := n.bindHTTP(n.listen, handler); err != nil {
+		return err
+	}
+	return n.wait(ctx)
+}
+
+// ServeTCP is the HTTP-less variant. It binds every configured forward and
+// blocks, and is the whole surface for a node with no HTTP front door.
+func (n *Node) ServeTCP(ctx context.Context) error {
+	if len(n.cfg.TCP) == 0 {
+		return ErrNoTCPForwards
+	}
+	if err := n.requireUp(); err != nil {
+		return err
+	}
+	if err := n.beginServing(); err != nil {
+		return err
+	}
+	if err := n.bindTCP(n.listen); err != nil {
+		return err
+	}
+	return n.wait(ctx)
+}
+
+func (n *Node) requireUp() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed {
+		return ErrClosed
+	}
+	if !n.up {
+		return ErrNotUp
+	}
+	return nil
+}
+
+func (n *Node) beginServing() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.served {
+		return ErrAlreadyServing
+	}
+	n.served = true
+	return nil
+}
+
+// bindHTTP binds every listener in the plan before reporting, so a caller
+// never advertises a URL or port that cannot accept a connection.
+func (n *Node) bindHTTP(tn tailnetListener, handler http.Handler) error {
+	if n.plan.TLS {
+		tlsListener, err := tn.ListenTLS("tcp", listenAddrHTTPS)
+		if err != nil {
+			return fmt.Errorf("listen tls: %w", err)
+		}
+		n.servers.start(tlsListener, handler)
+
+		redirectListener, err := tn.Listen("tcp", listenAddrHTTP)
+		if err != nil {
+			return fmt.Errorf("listen redirect: %w", err)
+		}
+		n.servers.start(redirectListener, redirectHandler(n.running.URL))
+	} else {
+		listener, err := tn.Listen("tcp", listenAddrHTTP)
+		if err != nil {
+			return fmt.Errorf("listen: %w", err)
+		}
+		n.servers.start(listener, handler)
+	}
+
+	if err := n.relay.serve(tn, n.cfg.TCP); err != nil {
+		return err
+	}
+	n.reportServing()
+	return nil
+}
+
+func (n *Node) bindTCP(tn tailnetListener) error {
+	if err := n.relay.serve(tn, n.cfg.TCP); err != nil {
+		return err
+	}
+	n.reportServing()
+	return nil
+}
+
+func (n *Node) reportServing() {
+	if n.cfg.OnServing != nil {
+		n.cfg.OnServing(n.running)
+	}
+}
+
+// wait blocks until the caller's context ends or a bound listener fails. A
+// clean shutdown returns nil; a listener that dies after binding is the
+// error a supervisor retries.
+func (n *Node) wait(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-n.done:
+		return nil
+	case err := <-n.servers.errs:
+		return err
+	case err := <-n.relay.errs:
+		return err
+	case <-n.backendFailed:
+		n.mu.Lock()
+		err := n.backendErr
+		n.mu.Unlock()
+		return err
+	}
+}
+
+// Close drains listeners, releases the state lock, and closes tsnet without
+// logging out, so a quick restart with the same directory reuses its name and
+// URL. It is idempotent and safe after a failed Up.
+func (n *Node) Close() error {
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return nil
+	}
+	n.closed = true
+	close(n.done)
+	watchCancel := n.watchCancel
+	watchDone := n.watchDone
+	n.mu.Unlock()
+
+	if watchCancel != nil {
+		watchCancel()
+	}
+	if watchDone != nil {
+		<-watchDone
+	}
+	if n.servers != nil {
+		n.servers.shutdown()
+	}
+	if n.relay != nil {
+		n.relay.shutdown(shutdownTimeout)
+	}
+	if n.lock != nil {
+		n.lock.release()
+		n.lock = nil
+	}
+	if n.server != nil {
+		n.server.Close()
+		n.server = nil
+	}
+	return nil
+}
+
+// WhoIs resolves the tailnet peer behind remoteAddr. It is the only Node
+// method the proxy needs.
+func (n *Node) WhoIs(ctx context.Context, remoteAddr string) (UserIdentity, error) {
+	if n.client == nil {
+		return UserIdentity{}, ErrNotUp
+	}
+	response, err := n.client.WhoIs(ctx, remoteAddr)
+	if err != nil {
+		return UserIdentity{}, err
+	}
+	if response == nil || response.UserProfile == nil || response.UserProfile.LoginName == "" {
+		return UserIdentity{}, errNoUserProfile
+	}
+	profile := response.UserProfile
+	return UserIdentity{
+		LoginName:   profile.LoginName,
+		DisplayName: profile.DisplayName,
+		UserID:      int64(profile.ID),
+	}, nil
+}
+
+func (n *Node) StateDir() string { return n.cfg.StateDir }
+
+func (n *Node) Hostname() string { return n.cfg.Hostname }
+
+// URL is the advertised HTTP URL, empty for a TCP-only node.
+func (n *Node) URL() string { return n.running.URL }
+
+func (n *Node) DNSName() string { return n.running.DNSName }
+
+func (n *Node) IPs() []string { return append([]string(nil), n.running.IPs...) }
+
+// Tags returns the tags control actually applied, which can differ from the
+// requested set.
+func (n *Node) Tags() []string { return append([]string(nil), n.running.Tags...) }
+
+// TagMismatch returns requested tags control did not apply.
+func (n *Node) TagMismatch() []string { return append([]string(nil), n.tagsMismatch...) }
+
+// KeyExpiry is zero when the node has none.
+func (n *Node) KeyExpiry() time.Time { return n.running.KeyExpiry }
+
+// tailnetListener is the subset of *tsnet.Server that Serve needs. Tests
 // substitute loopback listeners so the bind-then-report path is hermetic.
 type tailnetListener interface {
 	Listen(network, addr string) (net.Listener, error)
@@ -221,65 +604,11 @@ type tailnetListener interface {
 
 type httpServers struct {
 	logf    logger
+	verbose bool
 	servers []*http.Server
 	// A listener that stops serving usually means the node needs to reconnect,
-	// so run takes the error and a fresh process tries again.
+	// so Serve takes the error and a fresh process tries again.
 	errs chan error
-}
-
-// bindAndReport binds every configured listener and only then publishes
-// `running`, so a supervisor never advertises a URL or port that cannot accept
-// a connection.
-func bindAndReport(
-	server tailnetListener,
-	servers *httpServers,
-	relay *tcpRelay,
-	cfg Config,
-	status *ipnstate.Status,
-	handler http.Handler,
-	out *emitter,
-) error {
-	// HTTPS availability and the status shape are read from a netmap that can
-	// still be catching up (an admin-console toggle propagates through it), so
-	// both stay retryable rather than stopping the gateway for good.
-	plan, err := planHTTPS(cfg.HTTPS, status)
-	if err != nil {
-		return fatal(err)
-	}
-	running, err := runningEventFor(status, plan.TLS, cfg.TCP)
-	if err != nil {
-		return err
-	}
-	if plan.Warning != "" {
-		servers.logf("%s", plan.Warning)
-	}
-
-	if plan.TLS {
-		tlsListener, err := server.ListenTLS("tcp", listenAddrHTTPS)
-		if err != nil {
-			return fmt.Errorf("listen tls: %w", err)
-		}
-		servers.start(tlsListener, handler)
-
-		redirectListener, err := server.Listen("tcp", listenAddrHTTP)
-		if err != nil {
-			return fmt.Errorf("listen redirect: %w", err)
-		}
-		servers.start(redirectListener, redirectHandler(running.URL))
-	} else if cfg.HTTPEnabled() {
-		listener, err := server.Listen("tcp", listenAddrHTTP)
-		if err != nil {
-			return fmt.Errorf("listen: %w", err)
-		}
-		servers.start(listener, handler)
-	}
-
-	if err := relay.serve(server, cfg.TCP); err != nil {
-		return err
-	}
-
-	out.write(running)
-	return nil
 }
 
 func (h *httpServers) start(listener net.Listener, handler http.Handler) {
@@ -288,7 +617,7 @@ func (h *httpServers) start(listener net.Listener, handler http.Handler) {
 		// No WriteTimeout: it would cut long SSE and websocket streams.
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
-		ErrorLog:          serverErrorLog(h.logf),
+		ErrorLog:          serverErrorLog(h.logf, h.verbose),
 	}
 	h.servers = append(h.servers, httpServer)
 
@@ -309,31 +638,25 @@ func (h *httpServers) start(listener net.Listener, handler http.Handler) {
 const tlsHandshakeErrorPrefix = "http: TLS handshake error"
 
 // serverErrorLog routes the standard library's connection diagnostics through
-// logf, dropping TLS handshake noise. A port scanner, or a client that gives up
-// mid-handshake, produces that line on a perfectly healthy node.
-func serverErrorLog(logf logger) *log.Logger {
-	return log.New(serverErrorWriter{logf: logf}, "", 0)
+// logf, dropping TLS handshake noise unless the caller asked for it. A port
+// scanner, or a client that gives up mid-handshake, produces that line on a
+// perfectly healthy node.
+func serverErrorLog(logf logger, verbose bool) *log.Logger {
+	return log.New(serverErrorWriter{logf: logf, verbose: verbose}, "", 0)
 }
 
-type serverErrorWriter struct{ logf logger }
+type serverErrorWriter struct {
+	logf    logger
+	verbose bool
+}
 
 func (w serverErrorWriter) Write(p []byte) (int, error) {
 	line := strings.TrimRight(string(p), "\n")
-	if !verboseLogs() && strings.HasPrefix(line, tlsHandshakeErrorPrefix) {
+	if !w.verbose && strings.HasPrefix(line, tlsHandshakeErrorPrefix) {
 		return len(p), nil
 	}
 	w.logf("tssp: %s", line)
 	return len(p), nil
-}
-
-// verboseLogs reports whether TSSP_VERBOSE asks for the diagnostics tssp keeps
-// out of the way by default. tsnet's own debug logging has its own knob.
-func verboseLogs() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("TSSP_VERBOSE"))) {
-	case "1", "true", "yes":
-		return true
-	}
-	return false
 }
 
 func (h *httpServers) shutdown() {
@@ -353,9 +676,11 @@ func redirectHandler(baseURL string) http.Handler {
 	})
 }
 
-func runningEventFor(status *ipnstate.Status, tls bool, forwards []TCPForward) (runningEvent, error) {
+// runningFromStatus snapshots what a caller needs to advertise the node. The
+// status view is only valid for this call, so everything is copied.
+func runningFromStatus(status *ipnstate.Status, tls bool, forwards []TCPForward) (Running, error) {
 	if status == nil || status.Self == nil {
-		return runningEvent{}, errors.New("tailscale status has no self node")
+		return Running{}, errors.New("tailscale status has no self node")
 	}
 
 	dnsName := strings.TrimSuffix(status.Self.DNSName, ".")
@@ -363,7 +688,7 @@ func runningEventFor(status *ipnstate.Status, tls bool, forwards []TCPForward) (
 		// A TLS certificate only matches a DNS name. Falling back to the
 		// tailnet IP would advertise (and redirect to) an https URL that no
 		// certificate covers.
-		return runningEvent{}, errors.New("tailscale status has no DNS name for a TLS listener")
+		return Running{}, errors.New("tailscale status has no DNS name for a TLS listener")
 	}
 	ips := make([]string, 0, len(status.TailscaleIPs))
 	for _, ip := range status.TailscaleIPs {
@@ -375,7 +700,7 @@ func runningEventFor(status *ipnstate.Status, tls bool, forwards []TCPForward) (
 		host = ips[0]
 	}
 	if host == "" && len(forwards) == 0 {
-		return runningEvent{}, errors.New("tailscale status has no DNS name or tailnet IP")
+		return Running{}, errors.New("tailscale status has no DNS name or tailnet IP")
 	}
 
 	tags := []string{}
@@ -385,23 +710,30 @@ func runningEventFor(status *ipnstate.Status, tls bool, forwards []TCPForward) (
 		tags = append(tags, status.Self.Tags.AsSlice()...)
 	}
 
-	event := runningEvent{
-		Event:   "running",
+	running := Running{
 		DNSName: dnsName,
 		IPs:     ips,
 		TLS:     tls,
 		Tags:    tags,
-		TCP:     tcpEvents(forwards),
+		TCP:     forwards,
 	}
-	// A TCP-only node has no HTTP URL to report; supervisors print the ports
-	// from `TCP` instead.
+	// A TCP-only node has no HTTP URL to report; callers print the ports from
+	// TCP instead.
 	if host != "" && (tls || len(forwards) == 0) {
-		event.URL = scheme(tls) + "://" + host
+		running.URL = scheme(tls) + "://" + host
 	}
 	if status.Self.KeyExpiry != nil {
-		event.KeyExpiry = status.Self.KeyExpiry.UTC().Format(time.RFC3339)
+		running.KeyExpiry = status.Self.KeyExpiry.UTC()
 	}
-	return event, nil
+	return running, nil
+}
+
+func runningEventFor(status *ipnstate.Status, tls bool, forwards []TCPForward) (runningEvent, error) {
+	running, err := runningFromStatus(status, tls, forwards)
+	if err != nil {
+		return runningEvent{}, err
+	}
+	return runningEventFrom(running), nil
 }
 
 func scheme(tls bool) string {
@@ -411,18 +743,13 @@ func scheme(tls bool) string {
 	return "http"
 }
 
-// warnUnappliedTags reports tags the operator asked for that control did not
-// apply. Control drops a tag the requester cannot own without failing the
-// registration, so a node joins untagged while the ACL grant the operator
-// expected to match points at a tag nothing carries. Naming it is the
-// difference between a diagnosable 30 seconds and a silent misconfiguration.
-//
-// It returns "" when every requested tag was applied. Extra tags are not
-// reported: a key that carries its own tag applies it whether or not it was
-// requested here.
-func warnUnappliedTags(requested []string, status *ipnstate.Status) string {
+// unappliedTags returns requested tags control did not apply. Control drops a
+// tag the requester cannot own without failing the registration, so a node
+// joins untagged while the ACL grant the operator expected to match points at
+// a tag nothing carries.
+func unappliedTags(requested []string, status *ipnstate.Status) []string {
 	if len(requested) == 0 || status == nil || status.Self == nil {
-		return ""
+		return nil
 	}
 	applied := make(map[string]struct{}, status.Self.Tags.Len())
 	for _, tag := range status.Self.Tags.All() {
@@ -435,8 +762,26 @@ func warnUnappliedTags(requested []string, status *ipnstate.Status) string {
 			missing = append(missing, tag)
 		}
 	}
+	return missing
+}
+
+// warnUnappliedTags names the tags control refused, or "" when every requested
+// tag was applied. Extra tags are not reported: a key that carries its own tag
+// applies it whether or not it was requested here.
+func warnUnappliedTags(requested []string, status *ipnstate.Status) string {
+	return tagMismatchWarning(unappliedTags(requested, status), status)
+}
+
+func tagMismatchWarning(missing []string, status *ipnstate.Status) string {
 	if len(missing) == 0 {
 		return ""
+	}
+
+	applied := make(map[string]struct{})
+	if status != nil && status.Self != nil {
+		for _, tag := range status.Self.Tags.All() {
+			applied[tag] = struct{}{}
+		}
 	}
 	return fmt.Sprintf(
 		"tssp: control did not apply %s; the node joined as %s. "+
@@ -460,20 +805,20 @@ func describeTags(applied map[string]struct{}) string {
 	return strings.Join(tags, ", ")
 }
 
-// connectError turns a terminal backend error into the fatal error the process
-// exits with. Control reports every unusable key as "invalid key: API key ...
-// not valid" and never says why, so when a key was supplied the message names
-// the likely cause. The most common one for a second node is a single-use key
-// that the first registration already spent.
+// connectError turns a terminal backend error into the error the process exits
+// with. Control reports every unusable key as "invalid key: API key ... not
+// valid" and never says why, so when a key was supplied the message names the
+// likely cause. The most common one for a second node is a single-use key that
+// the first registration already spent.
 func connectError(cfg Config, err error) error {
 	hint := ""
 	if cfg.AuthKey != "" {
 		hint = authKeyRejectedHint(err)
 	}
 	if hint == "" {
-		return fatal(fmt.Errorf("connect: %w", err))
+		return classify(ErrAuthRejected, fmt.Errorf("connect: %w", err))
 	}
-	return fatal(fmt.Errorf("connect: %w (%s)", err, hint))
+	return classify(ErrAuthRejected, fmt.Errorf("connect: %w (%s)", err, hint))
 }
 
 // authKeyRejectedHint reports the next thing to check when control refused the

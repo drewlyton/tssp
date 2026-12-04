@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -30,24 +32,17 @@ const (
 	exitUsage = 64
 )
 
-// fatalError marks a failure no restart can fix: the configuration is wrong,
-// or the HTTPS mode requires a tailnet feature that is missing.
-type fatalError struct{ err error }
-
-func (e *fatalError) Error() string { return e.err.Error() }
-
-func (e *fatalError) Unwrap() error { return e.err }
-
+// fatal marks a failure no restart can fix. The category, not the call site,
+// is what exitStatusFor branches on.
 func fatal(err error) error {
-	if err == nil {
-		return nil
-	}
-	return &fatalError{err: err}
+	return classify(ErrConfig, err)
 }
 
 func isFatal(err error) bool {
-	var target *fatalError
-	return errors.As(err, &target)
+	return errors.Is(err, ErrConfig) ||
+		errors.Is(err, ErrLocked) ||
+		errors.Is(err, ErrHTTPSUnavailable) ||
+		errors.Is(err, ErrAuthRejected)
 }
 
 func exitStatusFor(err error) int {
@@ -99,30 +94,22 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 0
 		}
 		fmt.Fprintf(stderr, "tssp: %v\n", err)
-		return exitFatal
+		return exitStatusFor(err)
 	}
 
-	if !cfg.PrintURL {
-		return runForeground(cfg.Config, stdout, stderr, logf)
-	}
-
-	out := newEmitter(stdout, false)
-	out.human = true
-	return runForeground(cfg.Config, stdout, stderr, logf, out)
+	return runForeground(cfg, stdout, stderr, logf)
 }
 
 // runForeground is the lifecycle for the CLI path. Signals are the shutdown
 // request here, not stdin: a CLI is routinely started with stdin closed or
 // redirected from /dev/null (a systemd unit, nohup, a container), and treating
 // that EOF as "shut down now" would make it exit immediately.
-func runForeground(cfg Config, stdout, stderr io.Writer, logf logger, emitter ...*emitter) int {
+func runForeground(cli *cliConfig, stdout, stderr io.Writer, logf logger) int {
 	out := newEmitter(stdout, false)
-	if len(emitter) > 0 {
-		out = emitter[0]
-	}
+	out.human = cli.PrintURL
 
 	logf("tssp: starting hostname=%s serve=%s tcp=%d https=%s auth=%s version=%s",
-		cfg.Hostname, orNone(cfg.BackendAddr), len(cfg.TCP), cfg.HTTPS, authMode(cfg.AuthKey), version)
+		cli.Hostname, orNone(cli.BackendAddr), len(cli.TCP), cli.HTTPS, authMode(cli.AuthKey), version)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -130,7 +117,7 @@ func runForeground(cfg Config, stdout, stderr io.Writer, logf logger, emitter ..
 	signals, stopSignals := signal.NotifyContext(ctx, syscall.SIGTERM, os.Interrupt)
 	defer stopSignals()
 
-	if err := run(signals, cfg, out, logf); err != nil {
+	if err := runNode(signals, cli.Config, cli.BackendAddr, out, logf); err != nil {
 		out.error(err.Error())
 		logf("tssp: %v", err)
 		return exitStatusFor(err)
@@ -151,17 +138,26 @@ func runMain(stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, format+"\n", args...)
 	}
 
-	cfg, rest, err := readConfig(stdin)
+	wire, rest, err := readWireConfig(stdin)
 	if err != nil {
 		logf("tssp: %v", err)
 		newEmitter(stdout, false).error(err.Error())
-		return exitFatal
+		return exitStatusFor(err)
 	}
-	applyAuthKey(&cfg, os.Getenv)
+	applyAuthKey(&wire, os.Getenv)
 
-	out := newEmitter(stdout, cfg.QR)
+	// Normalize before logging so the start line names the sanitized hostname
+	// and the resolved HTTPS mode, not the raw wire spelling.
+	cfg, err := normalizeConfig(wire.Config())
+	if err != nil {
+		logf("tssp: %v", err)
+		newEmitter(stdout, false).error(err.Error())
+		return exitStatusFor(err)
+	}
+
+	out := newEmitter(stdout, wire.QR)
 	logf("tssp: starting hostname=%s serve=%s https=%s auth=%s",
-		cfg.Hostname, cfg.BackendAddr, cfg.HTTPS, authMode(cfg.AuthKey))
+		cfg.Hostname, wire.BackendAddr, cfg.HTTPS, authMode(cfg.AuthKey))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -176,12 +172,78 @@ func runMain(stdin io.Reader, stdout, stderr io.Writer) int {
 		cancel()
 	}()
 
-	if err := run(signals, cfg, out, logf); err != nil {
+	if err := runNode(signals, cfg, wire.BackendAddr, out, logf); err != nil {
 		out.error(err.Error())
 		logf("tssp: %v", err)
 		return exitStatusFor(err)
 	}
 	return 0
+}
+
+// runNode is the one lifecycle both front ends share. The callbacks are the
+// only output seam: the library never writes to stdout.
+func runNode(ctx context.Context, cfg Config, backendAddr string, out *emitter, logf logger) error {
+	// Normalize before New so the proxy sees the trimmed identity headers and
+	// the Node sees the resolved Verbose flag. New repeats the check, which is
+	// cheap and keeps a direct library caller on the same path.
+	normalized, err := normalizeConfig(cfg)
+	if err != nil {
+		return err
+	}
+	cfg = normalized
+	cfg.Verbose = verboseLogs()
+	cfg.Logf = logf
+	cfg.OnLoginURL = func(url string) {
+		out.notifyAuthURL(url)
+	}
+	cfg.OnServing = func(running Running) {
+		out.write(runningEventFrom(running))
+	}
+
+	node, err := New(cfg)
+	if err != nil {
+		return err
+	}
+	defer node.Close()
+
+	if err := node.Up(ctx); err != nil {
+		return err
+	}
+	// A shutdown that arrives while the node is still enrolling is a clean
+	// exit, not a Serve-before-Up mistake.
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	var handler http.Handler
+	if backendAddr != "" {
+		backend, err := url.Parse("http://" + backendAddr)
+		if err != nil {
+			return classify(ErrConfig, fmt.Errorf("backend address: %w", err))
+		}
+		handler = proxyHandler(proxyConfig{
+			Target:   backend,
+			Identity: cfg.Identity,
+			WhoIs:    node.WhoIs,
+			Logf:     logf,
+		})
+	}
+
+	if handler != nil {
+		return node.Serve(ctx, handler)
+	}
+	return node.ServeTCP(ctx)
+}
+
+// verboseLogs reports whether TSSP_VERBOSE asks for the diagnostics tssp keeps
+// out of the way by default. It lives on the CLI side because the library takes
+// the decision in Config.Verbose.
+func verboseLogs() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("TSSP_VERBOSE"))) {
+	case "1", "true", "yes":
+		return true
+	}
+	return false
 }
 
 // authMode keeps the startup log useful without ever printing the key.
@@ -192,21 +254,21 @@ func authMode(key string) string {
 	return "key"
 }
 
-// readConfig consumes the single startup line and returns the reader for the
-// rest of stdin, whose EOF the caller treats as a shutdown request.
-func readConfig(r io.Reader) (Config, io.Reader, error) {
+// readWireConfig consumes the single startup line and returns the reader for
+// the rest of stdin, whose EOF the caller treats as a shutdown request.
+func readWireConfig(r io.Reader) (WireConfig, io.Reader, error) {
 	buffered := bufio.NewReader(r)
 	line, err := buffered.ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
-		return Config{}, nil, fmt.Errorf("read config: %w", err)
+		return WireConfig{}, nil, classify(ErrConfig, fmt.Errorf("read config: %w", err))
 	}
 	if strings.TrimSpace(line) == "" {
-		return Config{}, nil, errors.New("read config: expected one JSON line on stdin")
+		return WireConfig{}, nil, classify(ErrConfig, errors.New("read config: expected one JSON line on stdin"))
 	}
 
-	cfg, err := parseConfig([]byte(line))
+	cfg, err := ParseWireConfig([]byte(line))
 	if err != nil {
-		return Config{}, nil, err
+		return WireConfig{}, nil, err
 	}
 	return cfg, buffered, nil
 }

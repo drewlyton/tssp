@@ -17,7 +17,7 @@ func syntheticStatus(magicDNS bool, certDomains []string) *ipnstate.Status {
 }
 
 func TestPlanHTTPSAutoUsesTLSWhenAvailable(t *testing.T) {
-	plan, err := planHTTPS(httpsAuto, syntheticStatus(true, []string{"preview.tailnet.ts.net"}))
+	plan, err := planHTTPS(HTTPSAuto, syntheticStatus(true, []string{"preview.tailnet.ts.net"}))
 	if err != nil {
 		t.Fatalf("planHTTPS: %v", err)
 	}
@@ -39,7 +39,7 @@ func TestPlanHTTPSAutoFallsBackWithWarning(t *testing.T) {
 
 	for name, status := range cases {
 		t.Run(name, func(t *testing.T) {
-			plan, err := planHTTPS(httpsAuto, status)
+			plan, err := planHTTPS(HTTPSAuto, status)
 			if err != nil {
 				t.Fatalf("planHTTPS: %v", err)
 			}
@@ -59,7 +59,7 @@ func TestPlanHTTPSAutoFallsBackWithWarning(t *testing.T) {
 }
 
 func TestPlanHTTPSOnRequiresTLS(t *testing.T) {
-	plan, err := planHTTPS(httpsOn, syntheticStatus(true, []string{"preview.tailnet.ts.net"}))
+	plan, err := planHTTPS(HTTPSOn, syntheticStatus(true, []string{"preview.tailnet.ts.net"}))
 	if err != nil {
 		t.Fatalf("planHTTPS: %v", err)
 	}
@@ -67,7 +67,7 @@ func TestPlanHTTPSOnRequiresTLS(t *testing.T) {
 		t.Error("TLS = false, want true")
 	}
 
-	_, err = planHTTPS(httpsOn, syntheticStatus(false, nil))
+	_, err = planHTTPS(HTTPSOn, syntheticStatus(false, nil))
 	if err == nil {
 		t.Fatal("planHTTPS(on) without MagicDNS succeeded, want error")
 	}
@@ -79,7 +79,7 @@ func TestPlanHTTPSOnRequiresTLS(t *testing.T) {
 }
 
 func TestPlanHTTPSOffNeverUsesTLS(t *testing.T) {
-	plan, err := planHTTPS(httpsOff, syntheticStatus(true, []string{"preview.tailnet.ts.net"}))
+	plan, err := planHTTPS(HTTPSOff, syntheticStatus(true, []string{"preview.tailnet.ts.net"}))
 	if err != nil {
 		t.Fatalf("planHTTPS: %v", err)
 	}

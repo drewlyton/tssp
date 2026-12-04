@@ -2,47 +2,83 @@ package main
 
 import (
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 )
 
+func mustParseWire(t *testing.T, line string) WireConfig {
+	t.Helper()
+	wire, err := ParseWireConfig([]byte(line))
+	if err != nil {
+		t.Fatalf("ParseWireConfig(%s): %v", line, err)
+	}
+	return wire
+}
+
 func mustParseConfig(t *testing.T, line string) Config {
 	t.Helper()
-	cfg, err := parseConfig([]byte(line))
+	cfg, err := parseAll(line)
 	if err != nil {
-		t.Fatalf("parseConfig(%s): %v", line, err)
+		t.Fatalf("parse config %s: %v", line, err)
 	}
 	return cfg
 }
 
+// parseAll is the wire path's first two steps: decode the line, then let the
+// library validate and normalize the mapped Config.
+func parseAll(line string) (Config, error) {
+	wire, err := ParseWireConfig([]byte(line))
+	if err != nil {
+		return Config{}, err
+	}
+	return normalizeConfig(wire.Config())
+}
+
 func TestParseConfigMinimalDefaults(t *testing.T) {
+	wire := mustParseWire(t, `{"state_dir":"/state","backend_addr":"127.0.0.1:4000"}`)
 	cfg := mustParseConfig(t, `{"state_dir":"/state","backend_addr":"127.0.0.1:4000"}`)
 
 	if cfg.Hostname != defaultHostname {
 		t.Errorf("Hostname = %q, want %q", cfg.Hostname, defaultHostname)
 	}
-	if cfg.HTTPS != httpsAuto {
-		t.Errorf("HTTPS = %q, want %q", cfg.HTTPS, httpsAuto)
+	if cfg.HTTPS != HTTPSAuto {
+		t.Errorf("HTTPS = %q, want %q", cfg.HTTPS, HTTPSAuto)
 	}
 	if cfg.AuthKey != "" || cfg.ControlURL != "" {
 		t.Errorf("AuthKey/ControlURL = %q/%q, want empty", cfg.AuthKey, cfg.ControlURL)
 	}
-	if !cfg.EphemeralNode() {
-		t.Error("EphemeralNode() = false, want true by default")
+	// An omitted ephemeral field is the wire contract's true, not the library
+	// Config zero value.
+	if wire.Ephemeral != nil {
+		t.Errorf("Ephemeral = %v, want nil when omitted", *wire.Ephemeral)
+	}
+	if !cfg.Ephemeral {
+		t.Error("Ephemeral = false, want the wire default of true")
 	}
 	if cfg.Identity != nil {
 		t.Errorf("Identity = %#v, want nil", cfg.Identity)
 	}
-	if cfg.QR {
+	if wire.QR {
 		t.Error("QR = true, want false by default")
 	}
-	if got, want := cfg.NodeDir(), "/state/"+defaultHostname; got != want {
-		t.Errorf("NodeDir() = %q, want %q", got, want)
+	if got, want := nodeDir(cfg), "/state/"+defaultHostname; got != want {
+		t.Errorf("nodeDir() = %q, want %q", got, want)
+	}
+
+	// The library default is the opposite on purpose: a node a caller did not
+	// ask to be ephemeral must survive its host process restarting.
+	durable, err := normalizeConfig(Config{StateDir: "/state"})
+	if err != nil {
+		t.Fatalf("normalizeConfig: %v", err)
+	}
+	if durable.Ephemeral {
+		t.Error("Config zero value is ephemeral, want a durable node")
 	}
 }
 
 func TestParseConfigFull(t *testing.T) {
-	cfg := mustParseConfig(t, `{
+	line := `{
 		"state_dir":"/app/data/tailscale",
 		"hostname":"Preview App",
 		"auth_key":"tskey-abc",
@@ -60,7 +96,10 @@ func TestParseConfigFull(t *testing.T) {
 			"strip_prefixes":["Tailscale-"," X-Ebb-Tailscale- ",""],
 			"strip_headers":["X-Ebb-Actor-Id","X-Other"]
 		}
-	}`)
+	}`
+
+	wire := mustParseWire(t, line)
+	cfg := mustParseConfig(t, line)
 
 	if cfg.StateDir != "/app/data/tailscale" {
 		t.Errorf("StateDir = %q", cfg.StateDir)
@@ -74,20 +113,20 @@ func TestParseConfigFull(t *testing.T) {
 	if cfg.ControlURL != "https://headscale.example.com" {
 		t.Errorf("ControlURL = %q", cfg.ControlURL)
 	}
-	if cfg.HTTPS != httpsOn {
-		t.Errorf("HTTPS = %q, want %q", cfg.HTTPS, httpsOn)
+	if cfg.HTTPS != HTTPSOn {
+		t.Errorf("HTTPS = %q, want %q", cfg.HTTPS, HTTPSOn)
 	}
-	if cfg.BackendAddr != "127.0.0.1:4000" {
-		t.Errorf("BackendAddr = %q", cfg.BackendAddr)
+	if wire.BackendAddr != "127.0.0.1:4000" {
+		t.Errorf("BackendAddr = %q", wire.BackendAddr)
 	}
-	if cfg.EphemeralNode() {
-		t.Error("EphemeralNode() = true, want false")
+	if cfg.Ephemeral {
+		t.Error("Ephemeral = true, want false")
 	}
-	if !cfg.QR {
+	if !wire.QR {
 		t.Error("QR = false, want true")
 	}
-	if got, want := cfg.NodeDir(), "/app/data/tailscale/preview-app"; got != want {
-		t.Errorf("NodeDir() = %q, want %q", got, want)
+	if got, want := nodeDir(cfg), "/app/data/tailscale/preview-app"; got != want {
+		t.Errorf("nodeDir() = %q, want %q", got, want)
 	}
 
 	identity := cfg.Identity
@@ -110,13 +149,13 @@ func TestParseConfigFull(t *testing.T) {
 }
 
 func TestParseConfigHTTPSModes(t *testing.T) {
-	for raw, want := range map[string]string{
-		"":       httpsAuto,
-		"auto":   httpsAuto,
-		" AUTO ": httpsAuto,
-		"on":     httpsOn,
-		"off":    httpsOff,
-		"OFF":    httpsOff,
+	for raw, want := range map[string]HTTPSMode{
+		"":       HTTPSAuto,
+		"auto":   HTTPSAuto,
+		" AUTO ": HTTPSAuto,
+		"on":     HTTPSOn,
+		"off":    HTTPSOff,
+		"OFF":    HTTPSOff,
 	} {
 		got, err := parseHTTPSMode(raw)
 		if err != nil {
@@ -182,6 +221,10 @@ func TestParseConfigRejectsInvalidInput(t *testing.T) {
 			line: `{"state_dir":"/state","backend_addr":"127.0.0.1:4000","identity":{"login_header":"X-Login","strip_headers":["bad header"]}}`,
 			want: "identity.strip_headers",
 		},
+		"duplicate tcp": {
+			line: `{"state_dir":"/state","tcp":[{"listen_port":5432,"target":"127.0.0.1:5432"},{"listen_port":5432,"target":"127.0.0.1:6000"}]}`,
+			want: "listed twice",
+		},
 		"not json": {
 			line: `not json`,
 			want: "config:",
@@ -194,9 +237,9 @@ func TestParseConfigRejectsInvalidInput(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			_, err := parseConfig([]byte(tc.line))
+			_, err := parseAll(tc.line)
 			if err == nil {
-				t.Fatalf("parseConfig(%s) succeeded, want error", tc.line)
+				t.Fatalf("parse %s succeeded, want error", tc.line)
 			}
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("error = %q, want it to contain %q", err, tc.want)
@@ -206,9 +249,9 @@ func TestParseConfigRejectsInvalidInput(t *testing.T) {
 }
 
 func TestParseConfigAcceptsIPv6Backend(t *testing.T) {
-	cfg := mustParseConfig(t, `{"state_dir":"/state","backend_addr":"[::1]:4000"}`)
-	if cfg.BackendAddr != "[::1]:4000" {
-		t.Errorf("BackendAddr = %q", cfg.BackendAddr)
+	wire := mustParseWire(t, `{"state_dir":"/state","backend_addr":"[::1]:4000"}`)
+	if wire.BackendAddr != "[::1]:4000" {
+		t.Errorf("BackendAddr = %q", wire.BackendAddr)
 	}
 }
 
@@ -216,6 +259,104 @@ func TestParseConfigIgnoresUnknownFields(t *testing.T) {
 	cfg := mustParseConfig(t, `{"state_dir":"/state","backend_addr":"127.0.0.1:4000","future_field":true}`)
 	if cfg.StateDir != "/state" {
 		t.Errorf("StateDir = %q", cfg.StateDir)
+	}
+}
+
+// TestWireConfigFieldsMapToConfig fails when a json-tagged wire field is added
+// without a mapping, which would otherwise be a silent no-op: the supervisor
+// sends it, the library ignores it, and nothing reports the gap.
+func TestWireConfigFieldsMapToConfig(t *testing.T) {
+	// An empty Config field marks a wire-only concept that the library form
+	// deliberately does not carry.
+	targets := map[string]string{
+		"state_dir":    "StateDir",
+		"hostname":     "Hostname",
+		"auth_key":     "AuthKey",
+		"control_url":  "ControlURL",
+		"https":        "HTTPS",
+		"backend_addr": "",
+		"tags":         "Tags",
+		"qr":           "",
+		"print_url":    "",
+		"tcp":          "TCP",
+		"ephemeral":    "Ephemeral",
+		"identity":     "Identity",
+	}
+
+	wireType := reflect.TypeOf(WireConfig{})
+	for i := 0; i < wireType.NumField(); i++ {
+		field := wireType.Field(i)
+		tag, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		if tag == "" {
+			t.Errorf("WireConfig.%s has no json tag", field.Name)
+			continue
+		}
+		if _, ok := targets[tag]; !ok {
+			t.Errorf("WireConfig.%s (%q) has no mapping entry; add one so a new wire field cannot silently no-op", field.Name, tag)
+		}
+	}
+
+	for tag, configField := range targets {
+		t.Run(tag, func(t *testing.T) {
+			wireValue := reflect.ValueOf(&WireConfig{}).Elem()
+			wireField := fieldByJSONTag(t, wireValue, tag)
+			if tag == "https" {
+				// The wire field is a string and the library field is an enum, so
+				// the sample has to be a real mode rather than any string.
+				wireField.SetString(HTTPSOn.String())
+			} else {
+				wireField.Set(nonZeroValue(t, wireField.Type()))
+			}
+
+			cfg := wireValue.Addr().Interface().(*WireConfig).Config()
+			if configField == "" {
+				return
+			}
+			target := reflect.ValueOf(cfg).FieldByName(configField)
+			if !target.IsValid() {
+				t.Fatalf("Config has no field %s", configField)
+			}
+			if target.IsZero() {
+				t.Errorf("%q did not reach Config.%s", tag, configField)
+			}
+		})
+	}
+}
+
+func fieldByJSONTag(t *testing.T, value reflect.Value, tag string) reflect.Value {
+	t.Helper()
+	typ := value.Type()
+	for i := 0; i < typ.NumField(); i++ {
+		field := typ.Field(i)
+		jsonTag, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		if jsonTag == tag {
+			return value.Field(i)
+		}
+	}
+	t.Fatalf("no WireConfig field with json tag %q", tag)
+	return reflect.Value{}
+}
+
+func nonZeroValue(t *testing.T, typ reflect.Type) reflect.Value {
+	t.Helper()
+	switch typ.Kind() {
+	case reflect.String:
+		return reflect.ValueOf("x").Convert(typ)
+	case reflect.Bool:
+		return reflect.ValueOf(true).Convert(typ)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return reflect.ValueOf(1).Convert(typ)
+	case reflect.Pointer:
+		value := reflect.New(typ.Elem())
+		if typ.Elem().Kind() == reflect.Bool {
+			value.Elem().SetBool(true)
+		}
+		return value
+	case reflect.Slice:
+		return reflect.MakeSlice(typ, 1, 1)
+	default:
+		t.Fatalf("no non-zero sample for %s", typ)
+		return reflect.Value{}
 	}
 }
 
@@ -263,19 +404,19 @@ func TestApplyAuthKeyPrecedence(t *testing.T) {
 		return func(name string) string { return values[name] }
 	}
 
-	cfg := Config{AuthKey: "from-config"}
+	cfg := WireConfig{AuthKey: "from-config"}
 	applyAuthKey(&cfg, env(map[string]string{"TS_AUTHKEY": "from-env"}))
 	if cfg.AuthKey != "from-config" {
 		t.Errorf("AuthKey = %q, want the config value", cfg.AuthKey)
 	}
 
-	cfg = Config{}
+	cfg = WireConfig{}
 	applyAuthKey(&cfg, env(map[string]string{"TS_AUTHKEY": "from-env"}))
 	if cfg.AuthKey != "from-env" {
 		t.Errorf("AuthKey = %q, want TS_AUTHKEY", cfg.AuthKey)
 	}
 
-	cfg = Config{}
+	cfg = WireConfig{}
 	applyAuthKey(&cfg, env(map[string]string{"TS_AUTH_KEY": "from-legacy-env"}))
 	if cfg.AuthKey != "from-legacy-env" {
 		t.Errorf("AuthKey = %q, want TS_AUTH_KEY", cfg.AuthKey)
@@ -283,7 +424,7 @@ func TestApplyAuthKeyPrecedence(t *testing.T) {
 
 	// No key is not an error: tsnet falls through to interactive login and
 	// tssp publishes the URL as a `login` event.
-	cfg = Config{}
+	cfg = WireConfig{}
 	applyAuthKey(&cfg, env(nil))
 	if cfg.AuthKey != "" {
 		t.Errorf("AuthKey = %q, want empty for interactive login", cfg.AuthKey)
@@ -300,12 +441,12 @@ func TestIdentityWithoutLoginHeaderIsDisabled(t *testing.T) {
 func TestReadConfigConsumesOneLine(t *testing.T) {
 	stdin := strings.NewReader(`{"state_dir":"/state","backend_addr":"127.0.0.1:4000"}` + "\nignored\n")
 
-	cfg, rest, err := readConfig(stdin)
+	wire, rest, err := readWireConfig(stdin)
 	if err != nil {
-		t.Fatalf("readConfig: %v", err)
+		t.Fatalf("readWireConfig: %v", err)
 	}
-	if cfg.StateDir != "/state" {
-		t.Errorf("StateDir = %q", cfg.StateDir)
+	if wire.StateDir != "/state" {
+		t.Errorf("StateDir = %q", wire.StateDir)
 	}
 
 	buffered, err := io.ReadAll(rest)
@@ -318,33 +459,30 @@ func TestReadConfigConsumesOneLine(t *testing.T) {
 }
 
 func TestReadConfigAcceptsLineWithoutTrailingNewline(t *testing.T) {
-	cfg, _, err := readConfig(strings.NewReader(`{"state_dir":"/state","backend_addr":"127.0.0.1:4000"}`))
+	wire, _, err := readWireConfig(strings.NewReader(`{"state_dir":"/state","backend_addr":"127.0.0.1:4000"}`))
 	if err != nil {
-		t.Fatalf("readConfig: %v", err)
+		t.Fatalf("readWireConfig: %v", err)
 	}
-	if cfg.StateDir != "/state" {
-		t.Errorf("StateDir = %q", cfg.StateDir)
+	if wire.StateDir != "/state" {
+		t.Errorf("StateDir = %q", wire.StateDir)
 	}
 }
 
 func TestReadConfigRejectsEmptyStdin(t *testing.T) {
-	if _, _, err := readConfig(strings.NewReader("")); err == nil {
-		t.Fatal("readConfig() succeeded on empty stdin, want error")
+	if _, _, err := readWireConfig(strings.NewReader("")); err == nil {
+		t.Fatal("readWireConfig() succeeded on empty stdin, want error")
 	}
 }
 
 func TestParseConfigAcceptsTagsWithoutAnAuthKey(t *testing.T) {
 	// The point of the flag: a tagged node with no key, authorized in a
 	// browser. Nothing in config validation may require a key for a tag.
-	cfg, err := parseConfig([]byte(`{
+	cfg := mustParseConfig(t, `{
 		"state_dir":"/tmp/tssp",
 		"hostname":"dev-preview",
 		"tags":[" tag:dev-preview "],
 		"backend_addr":"127.0.0.1:3000"
-	}`))
-	if err != nil {
-		t.Fatalf("parseConfig: %v", err)
-	}
+	}`)
 	if cfg.AuthKey != "" {
 		t.Errorf("AuthKey = %q, want an unkeyed node", cfg.AuthKey)
 	}
@@ -379,5 +517,22 @@ func TestNormalizeTagsRejectsWhatControlWould(t *testing.T) {
 	}
 	if _, err := normalizeTags([]string{"tag:ok-tag-2"}); err != nil {
 		t.Errorf("normalizeTags rejected a valid tag: %v", err)
+	}
+}
+
+func TestLibraryTypesHaveNoJSONTags(t *testing.T) {
+	// JSON is the wire contract's concern. A tag on a library type would make
+	// an accidental json.Marshal look like the supervisor format.
+	for _, typ := range []reflect.Type{
+		reflect.TypeOf(Config{}),
+		reflect.TypeOf(IdentityConfig{}),
+		reflect.TypeOf(TCPForward{}),
+	} {
+		for i := 0; i < typ.NumField(); i++ {
+			field := typ.Field(i)
+			if tag, ok := field.Tag.Lookup("json"); ok {
+				t.Errorf("%s.%s has a json tag %q, want none", typ.Name(), field.Name, tag)
+			}
+		}
 	}
 }

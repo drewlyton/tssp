@@ -17,9 +17,10 @@ type stateLock struct {
 	file *os.File
 }
 
-// errNodeDirLocked reports a directory another process already owns. It is
-// retryable: the usual cause is a restart overlapping the previous drain.
-var errNodeDirLocked = errors.New("node directory is locked by another tssp process")
+// ErrLocked reports a directory another process already owns. This is a
+// configuration failure rather than a transient one: a second node on the same
+// directory would race on tailscaled.state and corrupt the registration.
+var ErrLocked = errors.New("node directory is locked by another tssp process")
 
 func acquireStateLock(dir string) (*stateLock, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -35,7 +36,7 @@ func acquireStateLock(dir string) (*stateLock, error) {
 	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		file.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, errNodeDirLocked
+			return nil, ErrLocked
 		}
 		return nil, fmt.Errorf("lock node directory: %w", err)
 	}

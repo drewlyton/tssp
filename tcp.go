@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"net"
 	"strconv"
 	"strings"
 )
@@ -13,10 +12,10 @@ import (
 // parse frames, or inject anything, so any TCP protocol works.
 type TCPForward struct {
 	// ListenPort is the port on the tailnet node.
-	ListenPort int `json:"listen_port"`
+	ListenPort int
 	// Target is the host:port tssp dials over the host network, which is
 	// where the local service listens.
-	Target string `json:"target"`
+	Target string
 }
 
 // String renders the forward in the same grammar parseTCPForward accepts.
@@ -92,16 +91,14 @@ func parsePort(raw string) (int, error) {
 	return port, nil
 }
 
-// validateTCPForwards rejects duplicates and ports the HTTP listeners need.
-// Ports 80 and 443 are reserved whenever HTTP proxying is enabled, including
-// `https: auto`, because the resolved mode is only known after the node is up
-// and a forward that loses on port 80 at that point would surface as a
-// retryable listener error instead of a configuration mistake.
+// validateTCPForwards rejects duplicates and, when an HTTP listener will be
+// bound, the ports it needs. The HTTP check lives here rather than in
+// normalizeConfig because only Serve knows whether a handler was supplied.
 func validateTCPForwards(forwards []TCPForward, httpEnabled bool) error {
 	seen := make(map[int]struct{}, len(forwards))
 	for _, forward := range forwards {
 		if _, ok := seen[forward.ListenPort]; ok {
-			return fmt.Errorf("config: tcp forward: port %d is listed twice", forward.ListenPort)
+			return fmt.Errorf("%w: tcp forward: port %d is listed twice", ErrConfig, forward.ListenPort)
 		}
 		seen[forward.ListenPort] = struct{}{}
 
@@ -111,24 +108,11 @@ func validateTCPForwards(forwards []TCPForward, httpEnabled bool) error {
 		switch forward.ListenPort {
 		case 80, 443:
 			return fmt.Errorf(
-				"config: tcp forward: port %d is used by the HTTP listener; "+
+				"%w: tcp forward: port %d is used by the HTTP listener; "+
 					"remove --tcp %d or drop the HTTP backend",
-				forward.ListenPort, forward.ListenPort,
+				ErrConfig, forward.ListenPort, forward.ListenPort,
 			)
 		}
 	}
 	return nil
-}
-
-// normalizeBackendAddr lets a CLI caller write a bare port, which is what
-// "serve my local server" usually means.
-func normalizeBackendAddr(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	if _, err := strconv.Atoi(raw); err == nil {
-		return net.JoinHostPort("127.0.0.1", raw)
-	}
-	return raw
 }

@@ -6,7 +6,10 @@ import (
 	"tailscale.com/ipn/ipnstate"
 )
 
-var errHTTPSUnavailable = errors.New(
+// ErrHTTPSUnavailable means `https: on` was requested but the tailnet cannot
+// serve a certificate. It is a configuration error: waiting longer will not
+// enable MagicDNS or HTTPS.
+var ErrHTTPSUnavailable = errors.New(
 	"https is required but this tailnet does not serve MagicDNS and HTTPS certificates; " +
 		"enable MagicDNS and HTTPS in the Tailscale admin console (DNS page) to proceed",
 )
@@ -24,15 +27,15 @@ type listenerPlan struct {
 // planHTTPS decides between TLS on :443 (with an :80 redirect) and plain :80.
 // `on` fails instead of degrading; `auto` degrades but says which admin-console
 // toggle is missing.
-func planHTTPS(mode string, status *ipnstate.Status) (listenerPlan, error) {
+func planHTTPS(mode HTTPSMode, status *ipnstate.Status) (listenerPlan, error) {
 	available := tlsAvailable(status)
 
 	switch mode {
-	case httpsOff:
+	case HTTPSOff:
 		return listenerPlan{}, nil
-	case httpsOn:
+	case HTTPSOn:
 		if !available {
-			return listenerPlan{}, errHTTPSUnavailable
+			return listenerPlan{}, ErrHTTPSUnavailable
 		}
 		return listenerPlan{TLS: true}, nil
 	default:

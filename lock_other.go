@@ -4,8 +4,8 @@ package main
 
 import "errors"
 
-// errNodeDirLocked reports a directory another process already owns.
-var errNodeDirLocked = errors.New("node directory is locked by another tssp process")
+// ErrLocked reports a directory another process already owns.
+var ErrLocked = errors.New("node directory is locked by another tssp process")
 
 // stateLock is a no-op on platforms without flock. tssp ships linux and macOS
 // binaries; this file exists so the package still builds everywhere.
