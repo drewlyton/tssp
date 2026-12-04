@@ -13,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/drewlyton/tssp"
+	"github.com/drewlyton/tssp/proxy"
 	"golang.org/x/term"
 )
 
@@ -32,17 +34,41 @@ const (
 	exitUsage = 64
 )
 
+// logger is the diagnostic sink the CLI and its lifecycle helpers take. The
+// library keeps its own unexported alias so neither package's callers depend on
+// the other's spelling.
+type logger = func(format string, args ...any)
+
+// configError tags a CLI-side failure with tssp.ErrConfig without changing its
+// message: exitStatusFor branches on the category, while the operator reads the
+// original text. The library keeps the same wrapper unexported, because a
+// classifier is not part of its surface.
+type configError struct {
+	err error
+}
+
+func (e *configError) Error() string { return e.err.Error() }
+
+func (e *configError) Unwrap() error { return e.err }
+
+func (e *configError) Is(target error) bool {
+	return target == tssp.ErrConfig || errors.Is(e.err, target)
+}
+
 // fatal marks a failure no restart can fix. The category, not the call site,
 // is what exitStatusFor branches on.
 func fatal(err error) error {
-	return classify(ErrConfig, err)
+	if err == nil {
+		return nil
+	}
+	return &configError{err: err}
 }
 
 func isFatal(err error) bool {
-	return errors.Is(err, ErrConfig) ||
-		errors.Is(err, ErrLocked) ||
-		errors.Is(err, ErrHTTPSUnavailable) ||
-		errors.Is(err, ErrAuthRejected)
+	return errors.Is(err, tssp.ErrConfig) ||
+		errors.Is(err, tssp.ErrLocked) ||
+		errors.Is(err, tssp.ErrHTTPSUnavailable) ||
+		errors.Is(err, tssp.ErrAuthRejected)
 }
 
 func exitStatusFor(err error) int {
@@ -148,7 +174,7 @@ func runMain(stdin io.Reader, stdout, stderr io.Writer) int {
 
 	// Normalize before logging so the start line names the sanitized hostname
 	// and the resolved HTTPS mode, not the raw wire spelling.
-	cfg, err := normalizeConfig(wire.Config())
+	cfg, err := tssp.Normalize(wire.Config())
 	if err != nil {
 		logf("tssp: %v", err)
 		newEmitter(stdout, false).error(err.Error())
@@ -182,25 +208,18 @@ func runMain(stdin io.Reader, stdout, stderr io.Writer) int {
 
 // runNode is the one lifecycle both front ends share. The callbacks are the
 // only output seam: the library never writes to stdout.
-func runNode(ctx context.Context, cfg Config, backendAddr string, out *emitter, logf logger) error {
-	// Normalize before New so the proxy sees the trimmed identity headers and
-	// the Node sees the resolved Verbose flag. New repeats the check, which is
-	// cheap and keeps a direct library caller on the same path.
-	normalized, err := normalizeConfig(cfg)
-	if err != nil {
-		return err
-	}
-	cfg = normalized
+func runNode(ctx context.Context, cfg tssp.Config, backendAddr string, out *emitter, logf logger) error {
+	// The CLI owns these: they are output policy, not node behaviour.
 	cfg.Verbose = verboseLogs()
 	cfg.Logf = logf
 	cfg.OnLoginURL = func(url string) {
 		out.notifyAuthURL(url)
 	}
-	cfg.OnServing = func(running Running) {
+	cfg.OnServing = func(running tssp.Running) {
 		out.write(runningEventFrom(running))
 	}
 
-	node, err := New(cfg)
+	node, err := tssp.New(cfg)
 	if err != nil {
 		return err
 	}
@@ -219,9 +238,9 @@ func runNode(ctx context.Context, cfg Config, backendAddr string, out *emitter, 
 	if backendAddr != "" {
 		backend, err := url.Parse("http://" + backendAddr)
 		if err != nil {
-			return classify(ErrConfig, fmt.Errorf("backend address: %w", err))
+			return fatal(fmt.Errorf("backend address: %w", err))
 		}
-		handler = proxyHandler(proxyConfig{
+		handler = proxy.Handler(proxy.Config{
 			Target:   backend,
 			Identity: cfg.Identity,
 			WhoIs:    node.WhoIs,
@@ -260,10 +279,10 @@ func readWireConfig(r io.Reader) (WireConfig, io.Reader, error) {
 	buffered := bufio.NewReader(r)
 	line, err := buffered.ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
-		return WireConfig{}, nil, classify(ErrConfig, fmt.Errorf("read config: %w", err))
+		return WireConfig{}, nil, fatal(fmt.Errorf("read config: %w", err))
 	}
 	if strings.TrimSpace(line) == "" {
-		return WireConfig{}, nil, classify(ErrConfig, errors.New("read config: expected one JSON line on stdin"))
+		return WireConfig{}, nil, fatal(errors.New("read config: expected one JSON line on stdin"))
 	}
 
 	cfg, err := ParseWireConfig([]byte(line))

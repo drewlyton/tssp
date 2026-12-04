@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/drewlyton/tssp"
+	"tailscale.com/ipn/ipnstate"
 )
 
 func TestEmitterWritesCompactNDJSON(t *testing.T) {
@@ -104,4 +107,16 @@ func TestEmitterSkipsQRWhenDisabled(t *testing.T) {
 	if strings.Contains(buf.String(), `"event":"qr"`) {
 		t.Errorf("stdout = %q, want no qr event", buf.String())
 	}
+}
+
+// runningEventFor renders a status view into the wire event. Production renders
+// only the Running snapshot OnServing hands over, so the status-side path exists
+// for the frozen contract test, which pins that a status naming no self node
+// cannot become an event.
+func runningEventFor(status *ipnstate.Status, tls bool, forwards []tssp.TCPForward) (runningEvent, error) {
+	running, err := tssp.RunningFromStatus(status, tls, forwards)
+	if err != nil {
+		return runningEvent{}, err
+	}
+	return runningEventFrom(running), nil
 }

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/drewlyton/tssp"
 	"github.com/mdp/qrterminal/v3"
 )
 
@@ -40,6 +41,23 @@ type runningEvent struct {
 type errorEvent struct {
 	Event   string `json:"event"`
 	Message string `json:"message"`
+}
+
+// tcpForwardEvent is the wire form of a forward in the running event.
+type tcpForwardEvent struct {
+	Listen int    `json:"listen"`
+	Target string `json:"target"`
+}
+
+func tcpEvents(forwards []tssp.TCPForward) []tcpForwardEvent {
+	if len(forwards) == 0 {
+		return nil
+	}
+	events := make([]tcpForwardEvent, 0, len(forwards))
+	for _, forward := range forwards {
+		events = append(events, tcpForwardEvent{Listen: forward.ListenPort, Target: forward.Target})
+	}
+	return events
 }
 
 // emitter publishes the only thing tssp is allowed to put on stdout: one
@@ -120,7 +138,7 @@ func (e *emitter) error(message string) {
 // runningEventFrom renders the snapshot the Node took in Up. The CLI uses
 // this from OnServing; runningEventFor is its status-view counterpart and the
 // two must stay byte-compatible.
-func runningEventFrom(running Running) runningEvent {
+func runningEventFrom(running tssp.Running) runningEvent {
 	event := runningEvent{
 		Event:   "running",
 		URL:     running.URL,

@@ -1,9 +1,7 @@
-package main
+package tssp
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -42,7 +40,7 @@ func TestRedirectHandlerMovesToTLSWith308(t *testing.T) {
 	}
 }
 
-func TestRunningEventForTaggedNode(t *testing.T) {
+func TestRunningFromStatusTaggedNode(t *testing.T) {
 	status := &ipnstate.Status{
 		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.7")},
 		Self: &ipnstate.PeerStatus{
@@ -52,39 +50,31 @@ func TestRunningEventForTaggedNode(t *testing.T) {
 		},
 	}
 
-	event, err := runningEventFor(status, true, nil)
+	running, err := RunningFromStatus(status, true, nil)
 	if err != nil {
-		t.Fatalf("runningEventFor: %v", err)
+		t.Fatalf("RunningFromStatus: %v", err)
 	}
-	if event.URL != "https://preview.tailnet.ts.net" {
-		t.Errorf("URL = %q", event.URL)
+	if running.URL != "https://preview.tailnet.ts.net" {
+		t.Errorf("URL = %q", running.URL)
 	}
-	if event.DNSName != "preview.tailnet.ts.net" {
-		t.Errorf("DNSName = %q, want no trailing dot", event.DNSName)
+	if running.DNSName != "preview.tailnet.ts.net" {
+		t.Errorf("DNSName = %q, want no trailing dot", running.DNSName)
 	}
-	if len(event.IPs) != 1 || event.IPs[0] != "100.64.0.7" {
-		t.Errorf("IPs = %v", event.IPs)
+	if len(running.IPs) != 1 || running.IPs[0] != "100.64.0.7" {
+		t.Errorf("IPs = %v", running.IPs)
 	}
-	if len(event.Tags) != 1 || event.Tags[0] != "tag:dev-preview" {
-		t.Errorf("Tags = %v", event.Tags)
+	if len(running.Tags) != 1 || running.Tags[0] != "tag:dev-preview" {
+		t.Errorf("Tags = %v", running.Tags)
 	}
-	if event.KeyExpiry != "" {
-		t.Errorf("KeyExpiry = %q, want empty for a tagged node", event.KeyExpiry)
+	if !running.TLS {
+		t.Error("TLS = false, want true")
 	}
-
-	encoded, err := json.Marshal(event)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	if strings.Contains(string(encoded), "key_expiry") {
-		t.Errorf("encoded event %s contains key_expiry for a tagged node", encoded)
-	}
-	if !strings.Contains(string(encoded), `"tls":true`) {
-		t.Errorf("encoded event %s does not carry tls", encoded)
+	if !running.KeyExpiry.IsZero() {
+		t.Errorf("KeyExpiry = %v, want the zero time for a tagged node", running.KeyExpiry)
 	}
 }
 
-func TestRunningEventForUntaggedNodeCarriesExpiry(t *testing.T) {
+func TestRunningFromStatusUntaggedNodeCarriesExpiry(t *testing.T) {
 	expiry := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
 	status := &ipnstate.Status{
 		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.8")},
@@ -95,59 +85,81 @@ func TestRunningEventForUntaggedNodeCarriesExpiry(t *testing.T) {
 		},
 	}
 
-	event, err := runningEventFor(status, false, nil)
+	running, err := RunningFromStatus(status, false, nil)
 	if err != nil {
-		t.Fatalf("runningEventFor: %v", err)
+		t.Fatalf("RunningFromStatus: %v", err)
 	}
-	if event.URL != "http://preview.tailnet.ts.net" {
-		t.Errorf("URL = %q", event.URL)
+	if running.URL != "http://preview.tailnet.ts.net" {
+		t.Errorf("URL = %q", running.URL)
 	}
-	if event.KeyExpiry != "2027-01-02T03:04:05Z" {
-		t.Errorf("KeyExpiry = %q", event.KeyExpiry)
+	if !running.KeyExpiry.Equal(expiry) {
+		t.Errorf("KeyExpiry = %v, want %v", running.KeyExpiry, expiry)
 	}
-	if len(event.Tags) != 0 || event.Tags == nil {
-		t.Errorf("Tags = %#v, want an empty JSON list", event.Tags)
+	// An applied-tags list must stay empty rather than nil so the CLI's event
+	// serializes it as [] and not null.
+	if len(running.Tags) != 0 || running.Tags == nil {
+		t.Errorf("Tags = %#v, want an empty list", running.Tags)
 	}
 }
 
-func TestRunningEventFallsBackToTailnetIP(t *testing.T) {
+func TestRunningFromStatusFallsBackToTailnetIP(t *testing.T) {
 	status := &ipnstate.Status{
 		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.9")},
 		Self:         &ipnstate.PeerStatus{},
 	}
 
-	event, err := runningEventFor(status, false, nil)
+	running, err := RunningFromStatus(status, false, nil)
 	if err != nil {
-		t.Fatalf("runningEventFor: %v", err)
+		t.Fatalf("RunningFromStatus: %v", err)
 	}
-	if event.URL != "http://100.64.0.9" {
-		t.Errorf("URL = %q, want the IP fallback", event.URL)
+	if running.URL != "http://100.64.0.9" {
+		t.Errorf("URL = %q, want the IP fallback", running.URL)
 	}
-	if event.DNSName != "" {
-		t.Errorf("DNSName = %q, want empty", event.DNSName)
+	if running.DNSName != "" {
+		t.Errorf("DNSName = %q, want empty", running.DNSName)
 	}
 }
 
-func TestRunningEventRejectsTLSWithoutDNSName(t *testing.T) {
+func TestRunningFromStatusRejectsTLSWithoutDNSName(t *testing.T) {
 	status := &ipnstate.Status{
 		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.9")},
 		Self:         &ipnstate.PeerStatus{},
 	}
 
-	if _, err := runningEventFor(status, true, nil); err == nil {
-		t.Fatal("runningEventFor with TLS and no DNS name succeeded, want error")
+	if _, err := RunningFromStatus(status, true, nil); err == nil {
+		t.Fatal("RunningFromStatus with TLS and no DNS name succeeded, want error")
 	}
 }
 
-func TestRunningEventRequiresSelfNode(t *testing.T) {
-	if _, err := runningEventFor(nil, true, nil); err == nil {
-		t.Fatal("runningEventFor(nil) succeeded, want error")
+func TestRunningFromStatusRequiresSelfNode(t *testing.T) {
+	if _, err := RunningFromStatus(nil, true, nil); err == nil {
+		t.Fatal("RunningFromStatus(nil) succeeded, want error")
 	}
-	if _, err := runningEventFor(&ipnstate.Status{}, true, nil); err == nil {
-		t.Fatal("runningEventFor without Self succeeded, want error")
+	if _, err := RunningFromStatus(&ipnstate.Status{}, true, nil); err == nil {
+		t.Fatal("RunningFromStatus without Self succeeded, want error")
 	}
-	if _, err := runningEventFor(&ipnstate.Status{Self: &ipnstate.PeerStatus{}}, true, nil); err == nil {
-		t.Fatal("runningEventFor without a name or IP succeeded, want error")
+	if _, err := RunningFromStatus(&ipnstate.Status{Self: &ipnstate.PeerStatus{}}, true, nil); err == nil {
+		t.Fatal("RunningFromStatus without a name or IP succeeded, want error")
+	}
+}
+
+func TestRunningFromStatusCarriesTCPForwards(t *testing.T) {
+	status := &ipnstate.Status{
+		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.10")},
+		Self:         &ipnstate.PeerStatus{DNSName: "db.tailnet.ts.net."},
+	}
+	forwards := []TCPForward{{ListenPort: 5432, Target: "127.0.0.1:5432"}}
+
+	running, err := RunningFromStatus(status, false, forwards)
+	if err != nil {
+		t.Fatalf("RunningFromStatus: %v", err)
+	}
+	// A TCP-only node has no HTTP URL to advertise; the CLI prints the ports.
+	if running.URL != "" {
+		t.Errorf("URL = %q, want empty for a TCP-only node", running.URL)
+	}
+	if len(running.TCP) != 1 || running.TCP[0].ListenPort != 5432 {
+		t.Fatalf("TCP = %+v", running.TCP)
 	}
 }
 
@@ -232,39 +244,23 @@ func (f *fakeTailnet) Calls() []string {
 	return append([]string(nil), f.calls...)
 }
 
-func decodeRunningEvent(t *testing.T, buf *bytes.Buffer) runningEvent {
-	t.Helper()
-	line, err := buf.ReadString('\n')
-	if err != nil {
-		t.Fatalf("read running event: %v (buffer %q)", err, buf.String())
-	}
-	var event runningEvent
-	if err := json.Unmarshal([]byte(line), &event); err != nil {
-		t.Fatalf("decode running event %q: %v", line, err)
-	}
-	if event.Event != "running" {
-		t.Fatalf("event = %q, want running", event.Event)
-	}
-	return event
-}
-
 // testServingNode wires the bind path to a fake tailnet, with the plan and
 // identity snapshot Up would have produced.
-func testServingNode(t *testing.T, cfg Config, tn tailnetListener, status *ipnstate.Status) (*Node, *bytes.Buffer) {
+func testServingNode(t *testing.T, cfg Config, tn tailnetListener, status *ipnstate.Status) (*Node, *[]Running) {
 	t.Helper()
 
 	plan, err := planHTTPS(cfg.HTTPS, status)
 	if err != nil {
 		t.Fatalf("planHTTPS: %v", err)
 	}
-	running, err := runningFromStatus(status, plan.TLS, cfg.TCP)
+	running, err := RunningFromStatus(status, plan.TLS, cfg.TCP)
 	if err != nil {
-		t.Fatalf("runningFromStatus: %v", err)
+		t.Fatalf("RunningFromStatus: %v", err)
 	}
 
-	var out bytes.Buffer
+	var served []Running
 	cfg.OnServing = func(running Running) {
-		newEmitter(&out, false).write(runningEventFrom(running))
+		served = append(served, running)
 	}
 
 	node := &Node{
@@ -280,7 +276,7 @@ func testServingNode(t *testing.T, cfg Config, tn tailnetListener, status *ipnst
 		node.servers.shutdown()
 		node.relay.shutdown(time.Second)
 	})
-	return node, &out
+	return node, &served
 }
 
 func TestServeBindsHTTPSAndRedirectBeforeRunning(t *testing.T) {
@@ -288,14 +284,17 @@ func TestServeBindsHTTPSAndRedirectBeforeRunning(t *testing.T) {
 	status := syntheticStatus(true, []string{"preview.tailnet.ts.net"})
 	status.Self = &ipnstate.PeerStatus{DNSName: "preview.tailnet.ts.net."}
 
-	node, out := testServingNode(t, Config{HTTPS: HTTPSAuto}, fake, status)
+	node, served := testServingNode(t, Config{HTTPS: HTTPSAuto}, fake, status)
 	if err := node.bindHTTP(fake, http.NotFoundHandler()); err != nil {
 		t.Fatalf("serve: %v", err)
 	}
 
-	event := decodeRunningEvent(t, out)
+	if len(*served) != 1 {
+		t.Fatalf("OnServing calls = %d, want 1", len(*served))
+	}
+	event := (*served)[0]
 	if !event.TLS || event.URL != "https://preview.tailnet.ts.net" {
-		t.Errorf("event = %+v, want TLS on the MagicDNS name", event)
+		t.Errorf("running = %+v, want TLS on the MagicDNS name", event)
 	}
 
 	calls := fake.Calls()
@@ -309,14 +308,17 @@ func TestServeUsesPlainHTTPWhenTLSIsOff(t *testing.T) {
 	status := syntheticStatus(true, []string{"preview.tailnet.ts.net"})
 	status.Self = &ipnstate.PeerStatus{DNSName: "preview.tailnet.ts.net."}
 
-	node, out := testServingNode(t, Config{HTTPS: HTTPSOff}, fake, status)
+	node, served := testServingNode(t, Config{HTTPS: HTTPSOff}, fake, status)
 	if err := node.bindHTTP(fake, http.NotFoundHandler()); err != nil {
 		t.Fatalf("serve: %v", err)
 	}
 
-	event := decodeRunningEvent(t, out)
+	if len(*served) != 1 {
+		t.Fatalf("OnServing calls = %d, want 1", len(*served))
+	}
+	event := (*served)[0]
 	if event.TLS || event.URL != "http://preview.tailnet.ts.net" {
-		t.Errorf("event = %+v, want plain HTTP", event)
+		t.Errorf("running = %+v, want plain HTTP", event)
 	}
 	if calls := fake.Calls(); len(calls) != 1 || calls[0] != listenAddrHTTP {
 		t.Errorf("listen calls = %v, want only %s", calls, listenAddrHTTP)
@@ -334,8 +336,8 @@ func TestServeHTTPSOnWithoutTLSIsFatalAndBindsNothing(t *testing.T) {
 	if err == nil {
 		t.Fatal("planHTTPS succeeded, want a fatal HTTPS error")
 	}
-	if !isFatal(err) || !errors.Is(err, ErrHTTPSUnavailable) {
-		t.Errorf("error = %v, want fatal ErrHTTPSUnavailable", err)
+	if !errors.Is(err, ErrHTTPSUnavailable) {
+		t.Errorf("error = %v, want ErrHTTPSUnavailable", err)
 	}
 	if calls := fake.Calls(); len(calls) != 0 {
 		t.Errorf("listen calls = %v, want none before the HTTPS check", calls)
@@ -347,16 +349,18 @@ func TestServeBindFailureIsRetryableAndReportsNoRunning(t *testing.T) {
 	status := syntheticStatus(true, []string{"preview.tailnet.ts.net"})
 	status.Self = &ipnstate.PeerStatus{DNSName: "preview.tailnet.ts.net."}
 
-	node, out := testServingNode(t, Config{HTTPS: HTTPSAuto}, fake, status)
+	node, served := testServingNode(t, Config{HTTPS: HTTPSAuto}, fake, status)
 	err := node.bindHTTP(fake, http.NotFoundHandler())
 	if err == nil {
 		t.Fatal("serve succeeded, want a bind error")
 	}
-	if isFatal(err) {
-		t.Errorf("error = %v, want retryable", err)
+	// A bind failure is a retryable environment problem, so it must not carry
+	// the configuration category the CLI maps onto exit 78.
+	if errors.Is(err, ErrConfig) {
+		t.Errorf("error = %v, want a retryable failure", err)
 	}
-	if out.Len() != 0 {
-		t.Errorf("stdout = %q, want no running event after a bind failure", out.String())
+	if len(*served) != 0 {
+		t.Errorf("OnServing ran %d times, want none after a bind failure", len(*served))
 	}
 }
 
@@ -391,9 +395,10 @@ func TestConnectErrorExplainsARejectedKey(t *testing.T) {
 	rejected := errors.New("tsnet.Up: backend: invalid key: API key tskey-auth-exampleCNTRL not valid")
 
 	err := connectError(keyed, rejected)
-	if !isFatal(err) || exitStatusFor(err) != exitFatal {
-		t.Fatalf("exit status = %d, want %d (a rejected key never fixes itself)",
-			exitStatusFor(err), exitFatal)
+	// A rejected key never fixes itself, so it is terminal rather than
+	// retryable; the CLI maps this category onto exit 78.
+	if !errors.Is(err, ErrAuthRejected) {
+		t.Fatalf("error = %v, want ErrAuthRejected", err)
 	}
 	if !errors.Is(err, rejected) {
 		t.Error("the control error is no longer wrapped; a log reader loses it")
@@ -493,12 +498,14 @@ func TestWarnUnappliedTags(t *testing.T) {
 }
 
 func TestNodeRequestsConfiguredTags(t *testing.T) {
-	cfg := mustParseConfig(t, `{
-		"state_dir":"/tmp/tssp",
-		"hostname":"dev-preview",
-		"tags":["dev-preview"],
-		"backend_addr":"127.0.0.1:3000"
-	}`)
+	cfg, err := Normalize(Config{
+		StateDir: "/tmp/tssp",
+		Hostname: "dev-preview",
+		Tags:     []string{"dev-preview"},
+	})
+	if err != nil {
+		t.Fatalf("Normalize: %v", err)
+	}
 
 	server := newTailscaleServer(cfg, func(string, ...any) {})
 	// AdvertiseTags becomes Hostinfo.RequestTags, which is how control learns
@@ -606,19 +613,6 @@ func TestOnLoginURLFiresOncePerDistinctURL(t *testing.T) {
 	}
 }
 
-func TestExitStatusMapsErrorValues(t *testing.T) {
-	for _, err := range []error{ErrConfig, ErrLocked, ErrHTTPSUnavailable, ErrAuthRejected} {
-		if got := exitStatusFor(err); got != exitFatal {
-			t.Errorf("exitStatusFor(%v) = %d, want %d", err, got, exitFatal)
-		}
-	}
-	for _, err := range []error{ErrNotUp, ErrNoTCPForwards, ErrAlreadyServing, ErrClosed, errors.New("listener died")} {
-		if got := exitStatusFor(err); got != exitRetry {
-			t.Errorf("exitStatusFor(%v) = %d, want %d", err, got, exitRetry)
-		}
-	}
-}
-
 func TestServeTCPBindsForwardsAndReportsOnce(t *testing.T) {
 	fake := &fakeTailnet{}
 	status := syntheticStatus(true, []string{"db.tailnet.ts.net"})
@@ -638,7 +632,7 @@ func TestServeTCPBindsForwardsAndReportsOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("planHTTPS: %v", err)
 	}
-	running, err := runningFromStatus(status, plan.TLS, forwards)
+	running, err := RunningFromStatus(status, plan.TLS, forwards)
 	if err != nil {
 		t.Fatalf("runningFromStatus: %v", err)
 	}
@@ -677,7 +671,7 @@ func TestServeTCPBindsForwardsAndReportsOnce(t *testing.T) {
 // nil as "the node is up" would call Serve and get ErrNotUp, which names the
 // wrong problem and hides the shutdown it actually asked for.
 func TestUpReportsContextCancellationInsteadOfSuccess(t *testing.T) {
-	cfg, err := normalizeConfig(Config{StateDir: t.TempDir(), Hostname: "cancel-test"})
+	cfg, err := Normalize(Config{StateDir: t.TempDir(), Hostname: "cancel-test"})
 	if err != nil {
 		t.Fatalf("normalizeConfig: %v", err)
 	}

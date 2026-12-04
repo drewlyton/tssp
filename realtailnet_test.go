@@ -11,7 +11,7 @@
 //	TSSP_TEST_HOSTNAME=tssp-e2e-<unique>   (defaults to a timestamped name)
 //	TSSP_TEST_TAGS=tag:dev-preview         (comma separated)
 //	TSSP_TEST_HTTPS=auto                   (auto, on, or off; default auto)
-package main
+package tssp
 
 import (
 	"context"
@@ -20,8 +20,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -38,28 +36,20 @@ func TestRealTailnet(t *testing.T) {
 	if hostname == "" {
 		hostname = fmt.Sprintf("tssp-e2e-%d", time.Now().UnixNano()%1_000_000_000)
 	}
-	httpsMode := os.Getenv("TSSP_TEST_HTTPS")
-	if httpsMode == "" {
-		httpsMode = HTTPSAuto.String()
-	}
-
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Backend-Host", r.Host)
-		w.Header().Set("X-Backend-Proto", r.Header.Get("X-Forwarded-Proto"))
-		fmt.Fprint(w, "ok-from-backend")
-	}))
-	defer backend.Close()
+	httpsMode := httpsModeForTest(t, os.Getenv("TSSP_TEST_HTTPS"))
 
 	served := make(chan Running, 1)
-	cfg := WireConfig{
-		StateDir:    t.TempDir(),
-		Hostname:    hostname,
-		AuthKey:     authKey,
-		HTTPS:       httpsMode,
-		BackendAddr: strings.TrimPrefix(backend.URL, "http://"),
-	}.Config()
-	cfg.OnServing = func(running Running) {
-		served <- running
+	cfg := Config{
+		StateDir: t.TempDir(),
+		Hostname: hostname,
+		AuthKey:  authKey,
+		HTTPS:    httpsMode,
+		// A manual run must not leave a node behind: the library's zero value
+		// is durable on purpose, so the test asks for reaping explicitly.
+		Ephemeral: true,
+		OnServing: func(running Running) {
+			served <- running
+		},
 	}
 
 	node, err := New(cfg)
@@ -80,11 +70,16 @@ func TestRealTailnet(t *testing.T) {
 	}
 	t.Logf("node came up as %s (%v), https=%s", dnsName, node.IPs(), cfg.HTTPS)
 
-	backendURL, err := url.Parse(backend.URL)
-	if err != nil {
-		t.Fatalf("parse backend URL: %v", err)
-	}
-	handler := proxyHandler(proxyConfig{Target: backendURL, Logf: t.Logf})
+	// The reverse proxy lives in tssp/proxy, which imports this package, so a
+	// test in package tssp cannot import it (that is a test-only import cycle).
+	// The proxy's own tests pin Host preservation and X-Forwarded-Proto; this
+	// test only has to prove a request crossed the tailnet to a bound listener.
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != dnsName {
+			t.Errorf("handler Host = %q, want %q", r.Host, dnsName)
+		}
+		fmt.Fprint(w, "ok-from-node")
+	})
 
 	// Exercise the real Up -> Serve -> OnServing path, not a hand-built
 	// listener that bypasses it.
@@ -117,6 +112,9 @@ func TestRealTailnet(t *testing.T) {
 	ip := node.IPs()[0]
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			// tsnet runs its node in userspace, so the tailnet IP is only
+			// reachable through the node's own dialer; the host network
+			// cannot route 100.64/10 to it.
 			return node.server.Dial(ctx, network, net.JoinHostPort(ip, port))
 		},
 		// The transport default is 10s. The first TLS handshake can include
@@ -150,14 +148,8 @@ func TestRealTailnet(t *testing.T) {
 	}
 	defer response.Body.Close()
 	body, _ := io.ReadAll(response.Body)
-	if response.StatusCode != http.StatusOK || string(body) != "ok-from-backend" {
-		t.Fatalf("response = %d %q, want 200 ok-from-backend", response.StatusCode, body)
-	}
-	if got := response.Header.Get("X-Backend-Host"); got != dnsName {
-		t.Errorf("backend Host = %q, want %q", got, dnsName)
-	}
-	if got := response.Header.Get("X-Backend-Proto"); got != scheme {
-		t.Errorf("X-Forwarded-Proto = %q, want %q", got, scheme)
+	if response.StatusCode != http.StatusOK || string(body) != "ok-from-node" {
+		t.Fatalf("response = %d %q, want 200 ok-from-node", response.StatusCode, body)
 	}
 
 	if running.TLS {
@@ -193,5 +185,23 @@ func TestRealTailnet(t *testing.T) {
 	cancel()
 	if err := <-serveErr; err != nil {
 		t.Errorf("serve: %v", err)
+	}
+}
+
+// httpsModeForTest maps the manual test's TSSP_TEST_HTTPS spelling onto the
+// library enum. The string form belongs to the CLI, which owns its own flags.
+func httpsModeForTest(t *testing.T, raw string) HTTPSMode {
+	t.Helper()
+
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return HTTPSAuto
+	case "on":
+		return HTTPSOn
+	case "off":
+		return HTTPSOff
+	default:
+		t.Fatalf("TSSP_TEST_HTTPS=%q, want auto, on, or off", raw)
+		return HTTPSAuto
 	}
 }

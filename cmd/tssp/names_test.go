@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/drewlyton/tssp"
 )
 
 func TestRandomHostnameShape(t *testing.T) {
@@ -17,7 +19,8 @@ func TestRandomHostnameShape(t *testing.T) {
 	if name != "amber-otter-01" {
 		t.Errorf("name = %q, want amber-otter-01", name)
 	}
-	if len(name) > maxDNSLabelLen {
+	// A DNS label stops at 63 bytes, and the generated name must fit.
+	if len(name) > 63 {
 		t.Errorf("name %q is longer than a DNS label", name)
 	}
 	if !randomNamePattern.MatchString(name) {
@@ -34,13 +37,13 @@ func TestRandomHostnameRejectsShortEntropy(t *testing.T) {
 func TestAppKeyIsTheListenSurface(t *testing.T) {
 	cases := []struct {
 		serve    string
-		forwards []TCPForward
+		forwards []tssp.TCPForward
 		want     string
 	}{
 		{"127.0.0.1:3000", nil, "serve-3000"},
-		{"127.0.0.1:3000", []TCPForward{{ListenPort: 5432}}, "serve-3000"},
-		{"", []TCPForward{{ListenPort: 5432}}, "tcp-5432"},
-		{"", []TCPForward{{ListenPort: 6379}, {ListenPort: 5432}}, "tcp-5432"},
+		{"127.0.0.1:3000", []tssp.TCPForward{{ListenPort: 5432}}, "serve-3000"},
+		{"", []tssp.TCPForward{{ListenPort: 5432}}, "tcp-5432"},
+		{"", []tssp.TCPForward{{ListenPort: 6379}, {ListenPort: 5432}}, "tcp-5432"},
 		{"", nil, "default"},
 	}
 	for _, tc := range cases {

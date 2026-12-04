@@ -10,28 +10,16 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/drewlyton/tssp"
 )
 
 // cliConfig is the resolved result of flag parsing: a library Config plus the
 // few things that only matter to the interactive front end.
 type cliConfig struct {
-	Config
+	tssp.Config
 	BackendAddr string
 	PrintURL    bool
-	// stateDirExplicit records whether the user named a state directory, so a
-	// default can live under the per-user config dir without surprising anyone.
-	stateDirExplicit bool
-}
-
-// HTTPEnabled reports whether the CLI will pass a handler to Serve.
-func (c *cliConfig) HTTPEnabled() bool {
-	return c.BackendAddr != ""
-}
-
-// EphemeralNode reports the CLI's ephemeral decision. The flag defaults to
-// true because a CLI process is the node: when it dies, reaping is correct.
-func (c *cliConfig) EphemeralNode() bool {
-	return c.Ephemeral
 }
 
 // defaultStateDir is the per-user location for CLI nodes. The supervisor
@@ -65,7 +53,7 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 		"local `host:port` (or bare port) to serve over HTTP")
 	flags.StringVar(&hostname, "hostname", "",
 		"node name on the tailnet; defaults to `tssp-<serve port>`")
-	flags.StringVar(&https, "https", HTTPSAuto.String(), "`auto`, `on`, or `off`")
+	flags.StringVar(&https, "https", tssp.HTTPSAuto.String(), "`auto`, `on`, or `off`")
 	flags.StringVar(&stateDir, "state-dir", "",
 		"node state directory; defaults to a per-user directory")
 	flags.Var(&tags, "tag", "request an ACL tag, e.g. `tag:myapp` (repeatable)")
@@ -106,7 +94,7 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 	}
 
 	backendAddr := normalizeBackendAddr(serve)
-	cfg := Config{
+	cfg := tssp.Config{
 		StateDir:   strings.TrimSpace(stateDir),
 		HTTPS:      mode,
 		ControlURL: controlURL,
@@ -140,7 +128,7 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 	cfg.AuthKey = resolveAuthKey(cfg.AuthKey, getenv)
 
 	if backendAddr == "" && len(cfg.TCP) == 0 {
-		return nil, fmt.Errorf("%w: backend_addr or at least one tcp forward is required", ErrConfig)
+		return nil, fmt.Errorf("%w: backend_addr or at least one tcp forward is required", tssp.ErrConfig)
 	}
 	if backendAddr != "" {
 		if err := validateBackendAddr(backendAddr); err != nil {
@@ -149,21 +137,20 @@ func parseFlags(args []string, getenv func(string) string) (*cliConfig, error) {
 		// The CLI knows it will bind an HTTP listener, so the port collision
 		// is reported before a node is created. Serve repeats the check for
 		// library callers, where only the handler reveals it.
-		if err := validateTCPForwards(cfg.TCP, true); err != nil {
+		if err := tssp.ValidateTCPForwards(cfg.TCP, true); err != nil {
 			return nil, err
 		}
 	}
 
-	normalized, err := normalizeConfig(cfg)
+	normalized, err := tssp.Normalize(cfg)
 	if err != nil {
 		return nil, err
 	}
 
 	return &cliConfig{
-		Config:           normalized,
-		BackendAddr:      backendAddr,
-		PrintURL:         printURL,
-		stateDirExplicit: stateDir != "",
+		Config:      normalized,
+		BackendAddr: backendAddr,
+		PrintURL:    printURL,
 	}, nil
 }
 
@@ -208,8 +195,8 @@ func readAuthKeyFile(path string) (string, error) {
 
 // defaultIdentityConfig is the generic Tailscale header set. It is the names
 // the upstream tsnet-proxy uses, so a service built for that works unchanged.
-func defaultIdentityConfig() *IdentityConfig {
-	return &IdentityConfig{
+func defaultIdentityConfig() *tssp.IdentityConfig {
+	return &tssp.IdentityConfig{
 		LoginHeader:   "Tailscale-User-Login",
 		NameHeader:    "Tailscale-User-Name",
 		UserIDHeader:  "Tailscale-User-Id",
@@ -250,7 +237,7 @@ func (t *tagList) Set(value string) error {
 	return nil
 }
 
-type forwardList []TCPForward
+type forwardList []tssp.TCPForward
 
 func (f *forwardList) String() string {
 	rendered := make([]string, 0, len(*f))

@@ -1,6 +1,6 @@
 # Turning tssp into a library
 
-Status: agreed design, implementation in progress.
+Status: stages 0-2 landed; the package split is in the tree. Stages 3-4 remain.
 Consumers: the `tssp` CLI (this repo), `taildeploy` (in-process), `ebb_server`
 (subprocess, unchanged wire contract).
 
@@ -208,6 +208,34 @@ passing.
    `DNSName()` → `Serve`), error taxonomy finalised, README "use as a library",
    compatibility note.
 4. **Review**: independent pass over the whole branch.
+
+### Stage 2 notes: where the implementation deviated
+
+The split landed as described above: `tssp` (module root), `tssp/proxy`, and
+`cmd/tssp`, with `contract_test.go` moved unchanged and the purity guard now
+walking the two library directories. Three identifiers had to be exported that
+the "Library interface" listing above did not name. Each one is a value the CLI
+cannot recompute without duplicating library rules, and a duplicate would drift:
+
+- `Normalize(Config) (Config, error)` — `New` calls it. The CLI logs the
+  sanitized hostname, validates `--tcp` collisions early, and hands the resolved
+  `IdentityConfig` to `proxy.Handler`; all three need the same canonical form
+  the library would have used internally.
+- `ValidateTCPForwards([]TCPForward, bool) error` — `Serve` keeps the 80/443
+  reservation check, and the CLI reports the same collision before it creates a
+  node rather than after enrollment.
+- `RunningFromStatus(*ipnstate.Status, bool, []TCPForward) (Running, error)` —
+  `Up` uses it to take its snapshot. The frozen contract test renders a status
+  view through the CLI's `runningEventFor`, which is this function plus the wire
+  rendering; keeping one implementation is what makes the two byte-compatible.
+
+Two smaller notes. `runningEventFor` is now a CLI helper over
+`RunningFromStatus`; production renders only the `OnServing` snapshot.
+`realtailnet_test.go` stays in `package tssp` rather than `tssp_test`, because
+the planned surface has no dialer and the test's round trip has to reach the
+node's userspace netstack (`node.server.Dial`); a `tssp_test` version would need
+an exported `Dial`, which this plan does not list. If a dialer is added in a
+later stage, the test should move to the external test package.
 
 ## Follow-ups outside this repo
 

@@ -1,4 +1,7 @@
-package main
+// Package proxy is the reverse proxy tssp and its callers put in front of a
+// local backend on a tailnet node. It is a sibling of the node package so a
+// caller can use either without the other.
+package proxy
 
 import (
 	"context"
@@ -8,24 +11,26 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-)
 
-// whoisFunc resolves the tailnet peer behind remoteAddr. Production wraps
-// Node.WhoIs; tests inject a fake so the proxy needs no tailnet.
-type whoisFunc func(ctx context.Context, remoteAddr string) (UserIdentity, error)
+	"github.com/drewlyton/tssp"
+)
 
 var errNoUserIdentity = errors.New("peer has no tailnet user identity")
 
-type proxyConfig struct {
+// Config describes one reverse proxy. Target is the backend; Identity turns a
+// tailnet peer into headers for it, and is nil when the request is forwarded
+// unchanged. WhoIs resolves the peer behind a remote address, and Logf
+// receives per-request diagnostics (nil discards them).
+type Config struct {
 	Target   *url.URL
-	Identity *IdentityConfig
-	WhoIs    whoisFunc
+	Identity *tssp.IdentityConfig
+	WhoIs    func(context.Context, string) (tssp.UserIdentity, error)
 	Logf     func(format string, args ...any)
 }
 
-// proxyHandler is self-contained on purpose: Stage 2 moves it into
-// tssp/proxy without edits, so it references no CLI state and no Node.
-func proxyHandler(cfg proxyConfig) http.Handler {
+// Handler builds the reverse proxy. It is self-contained: it references no
+// node state, so the node package never depends on it.
+func Handler(cfg Config) http.Handler {
 	reverseProxy := httputil.NewSingleHostReverseProxy(cfg.Target)
 	// SSE must reach the browser on each upstream write, not on a buffer flush.
 	reverseProxy.FlushInterval = -1
@@ -71,7 +76,7 @@ func proxyHandler(cfg proxyConfig) http.Handler {
 	})
 }
 
-func (cfg proxyConfig) logf(format string, args ...any) {
+func (cfg Config) logf(format string, args ...any) {
 	if cfg.Logf != nil {
 		cfg.Logf(format, args...)
 	}
@@ -82,16 +87,20 @@ func (cfg proxyConfig) logf(format string, args ...any) {
 // both this and a WhoIs failure: the client sees a gateway problem it can
 // retry, not an authorization decision it should cache. The reason is logged
 // to stderr.
-func resolveIdentity(ctx context.Context, whois whoisFunc, remoteAddr string) (UserIdentity, error) {
+func resolveIdentity(
+	ctx context.Context,
+	whois func(context.Context, string) (tssp.UserIdentity, error),
+	remoteAddr string,
+) (tssp.UserIdentity, error) {
 	if whois == nil {
-		return UserIdentity{}, errors.New("no WhoIs resolver configured")
+		return tssp.UserIdentity{}, errors.New("no WhoIs resolver configured")
 	}
 	identity, err := whois(ctx, remoteAddr)
 	if err != nil {
-		return UserIdentity{}, err
+		return tssp.UserIdentity{}, err
 	}
 	if identity.LoginName == "" {
-		return UserIdentity{}, errNoUserIdentity
+		return tssp.UserIdentity{}, errNoUserIdentity
 	}
 	return identity, nil
 }
@@ -100,7 +109,7 @@ func resolveIdentity(ctx context.Context, whois whoisFunc, remoteAddr string) (U
 // gateway owns, plus the configured prefixes and names. The owned names are
 // always stripped: a peer must not keep a spoofed value when the resolved
 // profile has no display name, user id, or secret to overwrite it with.
-func stripIdentityHeaders(header http.Header, identity *IdentityConfig) {
+func stripIdentityHeaders(header http.Header, identity *tssp.IdentityConfig) {
 	owned := make(map[string]struct{}, 4+len(identity.StripHeaders))
 	for _, name := range []string{
 		identity.LoginHeader,
@@ -137,7 +146,7 @@ func hasAnyPrefix(value string, prefixes []string) bool {
 	return false
 }
 
-func injectIdentity(header http.Header, identity *IdentityConfig, user UserIdentity) {
+func injectIdentity(header http.Header, identity *tssp.IdentityConfig, user tssp.UserIdentity) {
 	header.Set(identity.LoginHeader, user.LoginName)
 	if identity.NameHeader != "" && user.DisplayName != "" {
 		header.Set(identity.NameHeader, user.DisplayName)

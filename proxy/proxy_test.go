@@ -1,4 +1,4 @@
-package main
+package proxy
 
 import (
 	"bufio"
@@ -17,6 +17,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/drewlyton/tssp"
 )
 
 type recordedRequest struct {
@@ -39,14 +41,18 @@ func echoBackend(t *testing.T) *httptest.Server {
 	return server
 }
 
-func whoisReturning(user UserIdentity) whoisFunc {
-	return func(context.Context, string) (UserIdentity, error) {
+// whoisResolver is the WhoIs callback Config takes: production passes
+// tssp.Node.WhoIs, and the tests inject a fake so the proxy needs no tailnet.
+type whoisResolver = func(context.Context, string) (tssp.UserIdentity, error)
+
+func whoisReturning(user tssp.UserIdentity) whoisResolver {
+	return func(context.Context, string) (tssp.UserIdentity, error) {
 		return user, nil
 	}
 }
 
-func testIdentity() *IdentityConfig {
-	return &IdentityConfig{
+func testIdentity() *tssp.IdentityConfig {
+	return &tssp.IdentityConfig{
 		LoginHeader:   "Tailscale-User-Login",
 		NameHeader:    "Tailscale-User-Name",
 		UserIDHeader:  "X-Ebb-Tailscale-User-Id",
@@ -60,13 +66,13 @@ func testIdentity() *IdentityConfig {
 // newTestProxy uses TLS so the proxy sees the inbound TLS state and therefore
 // writes X-Forwarded-Proto: https, which is what a real tsnet ListenTLS peer
 // looks like.
-func newTestProxy(t *testing.T, backendURL string, identity *IdentityConfig, whois whoisFunc) *httptest.Server {
+func newTestProxy(t *testing.T, backendURL string, identity *tssp.IdentityConfig, whois whoisResolver) *httptest.Server {
 	t.Helper()
 	backend, err := url.Parse(backendURL)
 	if err != nil {
 		t.Fatalf("parse backend URL: %v", err)
 	}
-	server := httptest.NewTLSServer(proxyHandler(proxyConfig{
+	server := httptest.NewTLSServer(Handler(Config{
 		Target:   backend,
 		Identity: identity,
 		WhoIs:    whois,
@@ -76,13 +82,13 @@ func newTestProxy(t *testing.T, backendURL string, identity *IdentityConfig, who
 	return server
 }
 
-func newPlainTestProxy(t *testing.T, backendURL string, identity *IdentityConfig, whois whoisFunc) *httptest.Server {
+func newPlainTestProxy(t *testing.T, backendURL string, identity *tssp.IdentityConfig, whois whoisResolver) *httptest.Server {
 	t.Helper()
 	backend, err := url.Parse(backendURL)
 	if err != nil {
 		t.Fatalf("parse backend URL: %v", err)
 	}
-	server := httptest.NewServer(proxyHandler(proxyConfig{
+	server := httptest.NewServer(Handler(Config{
 		Target:   backend,
 		Identity: identity,
 		WhoIs:    whois,
@@ -113,7 +119,7 @@ func getThroughProxy(t *testing.T, proxy *httptest.Server, path string, mutate f
 
 func TestProxyInjectsIdentityAndStripsSpoofedHeaders(t *testing.T) {
 	backend := echoBackend(t)
-	proxy := newTestProxy(t, backend.URL, testIdentity(), whoisReturning(UserIdentity{
+	proxy := newTestProxy(t, backend.URL, testIdentity(), whoisReturning(tssp.UserIdentity{
 		UserID:      42,
 		LoginName:   "alice@example.com",
 		DisplayName: "Alice",
@@ -207,7 +213,7 @@ func TestProxyOmitsAbsentProfileFieldsAndStripsTheirSpoofs(t *testing.T) {
 	backend := echoBackend(t)
 	identity := testIdentity()
 	identity.Secret = "" // so the secret header is stripped but not re-injected
-	proxy := newTestProxy(t, backend.URL, identity, whoisReturning(UserIdentity{
+	proxy := newTestProxy(t, backend.URL, identity, whoisReturning(tssp.UserIdentity{
 		LoginName: "bob@example.com",
 	}))
 
@@ -236,14 +242,14 @@ func TestProxyOmitsAbsentProfileFieldsAndStripsTheirSpoofs(t *testing.T) {
 }
 
 func TestProxyForbidsPeersWithoutIdentity(t *testing.T) {
-	cases := map[string]whoisFunc{
-		"nil identity": func(context.Context, string) (UserIdentity, error) {
-			return UserIdentity{}, nil
+	cases := map[string]whoisResolver{
+		"nil identity": func(context.Context, string) (tssp.UserIdentity, error) {
+			return tssp.UserIdentity{}, nil
 		},
-		"tagged peer": func(context.Context, string) (UserIdentity, error) {
-			return UserIdentity{}, nil
+		"tagged peer": func(context.Context, string) (tssp.UserIdentity, error) {
+			return tssp.UserIdentity{}, nil
 		},
-		"empty login": whoisReturning(UserIdentity{DisplayName: "Tagged"}),
+		"empty login": whoisReturning(tssp.UserIdentity{DisplayName: "Tagged"}),
 	}
 
 	for name, whois := range cases {
@@ -259,8 +265,8 @@ func TestProxyForbidsPeersWithoutIdentity(t *testing.T) {
 }
 
 func TestProxyTreatsWhoIsFailureAsBadGateway(t *testing.T) {
-	proxy := newTestProxy(t, echoBackend(t).URL, testIdentity(), func(context.Context, string) (UserIdentity, error) {
-		return UserIdentity{}, errors.New("peer not found")
+	proxy := newTestProxy(t, echoBackend(t).URL, testIdentity(), func(context.Context, string) (tssp.UserIdentity, error) {
+		return tssp.UserIdentity{}, errors.New("peer not found")
 	})
 
 	response := getThroughProxy(t, proxy, "/sync", nil)
@@ -271,9 +277,9 @@ func TestProxyTreatsWhoIsFailureAsBadGateway(t *testing.T) {
 
 func TestProxyWithoutIdentityForwardsUnchangedAndSkipsWhoIs(t *testing.T) {
 	backend := echoBackend(t)
-	proxy := newTestProxy(t, backend.URL, nil, func(context.Context, string) (UserIdentity, error) {
+	proxy := newTestProxy(t, backend.URL, nil, func(context.Context, string) (tssp.UserIdentity, error) {
 		t.Error("WhoIs was called although identity injection is disabled")
-		return UserIdentity{}, errors.New("unexpected")
+		return tssp.UserIdentity{}, errors.New("unexpected")
 	})
 
 	response := getThroughProxy(t, proxy, "/plain", func(r *http.Request) {
@@ -304,7 +310,7 @@ func TestProxyReturnsBadGatewayWhenBackendIsUnreachable(t *testing.T) {
 	unreachable := "http://" + listener.Addr().String()
 	_ = listener.Close()
 
-	proxy := newTestProxy(t, unreachable, testIdentity(), whoisReturning(UserIdentity{
+	proxy := newTestProxy(t, unreachable, testIdentity(), whoisReturning(tssp.UserIdentity{
 		LoginName: "alice@example.com",
 	}))
 
@@ -418,10 +424,10 @@ func TestProxyUpgradesWebsocketAndKeepsIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse backend URL: %v", err)
 	}
-	proxy := httptest.NewServer(proxyHandler(proxyConfig{
+	proxy := httptest.NewServer(Handler(Config{
 		Target:   backendURL,
 		Identity: testIdentity(),
-		WhoIs: whoisReturning(UserIdentity{
+		WhoIs: whoisReturning(tssp.UserIdentity{
 			UserID:      42,
 			LoginName:   "alice@example.com",
 			DisplayName: "Alice",
@@ -522,7 +528,7 @@ func TestInjectIdentityFormatsUserIDAndSkipsEmptyFields(t *testing.T) {
 	identity := testIdentity()
 	header := http.Header{}
 
-	injectIdentity(header, identity, UserIdentity{
+	injectIdentity(header, identity, tssp.UserIdentity{
 		UserID:      123456789,
 		LoginName:   "alice@example.com",
 		DisplayName: "",
@@ -539,5 +545,32 @@ func TestInjectIdentityFormatsUserIDAndSkipsEmptyFields(t *testing.T) {
 	}
 	if _, ok := header["Tailscale-User-Name"]; ok {
 		t.Error("name header present for an empty display name")
+	}
+}
+
+// TestHTTPProxyStillWorksAlongsideTCP keeps the mixed-surface case covered: a
+// node that publishes raw TCP forwards still serves HTTP through the same
+// handler, and neither path depends on the other.
+func TestHTTPProxyStillWorksAlongsideTCP(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer backend.Close()
+
+	backendURL, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatalf("parse backend URL: %v", err)
+	}
+	proxyServer := httptest.NewServer(Handler(Config{Target: backendURL, Logf: t.Logf}))
+	defer proxyServer.Close()
+
+	response, err := proxyServer.Client().Get(proxyServer.URL + "/mixed")
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	defer response.Body.Close()
+	body, _ := io.ReadAll(response.Body)
+	if string(body) != "ok" {
+		t.Errorf("body = %q", body)
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/drewlyton/tssp"
 )
 
 func TestRunMainReportsUnusableConfigAsFatal(t *testing.T) {
@@ -56,6 +58,26 @@ func TestFatalErrorsKeepTheirCause(t *testing.T) {
 	}
 	if got := exitStatusFor(fatal(nil)); got != exitRetry {
 		t.Errorf("fatal(nil) exit status = %d, want the retry status", got)
+	}
+}
+
+// TestExitStatusMapsErrorValues pins the by-error-type mapping: a failure is
+// classified by the category it carries, not by the call site that raised it.
+func TestExitStatusMapsErrorValues(t *testing.T) {
+	for _, err := range []error{
+		tssp.ErrConfig, tssp.ErrLocked, tssp.ErrHTTPSUnavailable, tssp.ErrAuthRejected,
+	} {
+		if got := exitStatusFor(err); got != exitFatal {
+			t.Errorf("exitStatusFor(%v) = %d, want %d", err, got, exitFatal)
+		}
+	}
+	for _, err := range []error{
+		tssp.ErrNotUp, tssp.ErrNoTCPForwards, tssp.ErrAlreadyServing, tssp.ErrClosed,
+		errors.New("listener died"),
+	} {
+		if got := exitStatusFor(err); got != exitRetry {
+			t.Errorf("exitStatusFor(%v) = %d, want %d", err, got, exitRetry)
+		}
 	}
 }
 

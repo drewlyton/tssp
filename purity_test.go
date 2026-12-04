@@ -1,7 +1,7 @@
-package main
+package tssp
 
 // purity_test.go enforces the invariant that makes the library extractable:
-// the code that becomes `package tssp` never touches process state.
+// the library packages never touch process state.
 //
 // The rule is a product decision, not a style preference. A library imported by
 // a Go program must not read the environment (the host owns it), must not look
@@ -21,24 +21,17 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"testing"
 )
 
-// libraryFiles are the sources that move into the library packages. It is a
-// fixed list rather than a directory walk because the split is what this test
-// guards: adding a file to the library must be a deliberate edit here.
-var libraryFiles = []string{
-	"config.go",
-	"node.go",
-	"proxy.go",
-	"tcp.go",
-	"relay.go",
-	"https.go",
-	"event.go",
-	"lock_unix.go",
-	"lock_other.go",
-}
+// libraryDirs are the packages that ship to importers. cmd/ is the CLI and is
+// deliberately not scanned: flag parsing, the environment, signals, and exit
+// codes are its whole job. A directory walk, rather than a list of file names,
+// is what the split made honest: a new file in either package is covered the
+// moment it exists.
+var libraryDirs = []string{".", "proxy"}
 
 // bannedSelectors are process-state references the library may not make.
 var bannedSelectors = map[string]string{
@@ -53,14 +46,37 @@ var bannedSelectors = map[string]string{
 }
 
 // expectedViolations records the process-state references that still exist and
-// are scheduled to disappear. The extraction shrinks this map to empty; an
-// entry that outlives the change fails the test, and so does a new one.
+// are scheduled to disappear. The extraction leaves it empty: an entry that
+// outlives the change fails the test, and so does a new one.
 var expectedViolations = map[string][]string{}
+
+// libraryFiles returns every non-test source file in the library packages,
+// relative to the module root.
+func libraryFiles(t *testing.T) []string {
+	t.Helper()
+
+	var files []string
+	for _, dir := range libraryDirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("read %s: %v", dir, err)
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			files = append(files, filepath.Join(dir, name))
+		}
+	}
+	sort.Strings(files)
+	return files
+}
 
 func TestLibraryFilesAvoidProcessState(t *testing.T) {
 	found := make(map[string][]string)
 
-	for _, name := range libraryFiles {
+	for _, name := range libraryFiles(t) {
 		t.Run(name, func(t *testing.T) {
 			src, err := os.ReadFile(name)
 			if err != nil {
@@ -117,10 +133,10 @@ func stripComments(t *testing.T, src []byte, file *ast.File) string {
 // state" half of the invariant: two nodes must not be able to interfere through
 // a shared variable, because one process may hold many of them.
 //
-// Constant groups and the version stamp are allowed. A var with an initializer
-// that is itself a function of nothing (a sentinel error, a slice of words) is
-// allowed, because it is read-only after init: the check therefore only rejects
-// package-level vars that are written somewhere in the package.
+// Constant groups are allowed. A var with an initializer that is itself a
+// function of nothing (a sentinel error, a slice of words) is allowed, because
+// it is read-only after init: the check therefore only rejects package-level
+// vars that are written somewhere in the package.
 func TestLibraryFilesDeclareNoPackageGlobals(t *testing.T) {
 	assigned := assignedPackageVars(t)
 
@@ -130,23 +146,15 @@ func TestLibraryFilesDeclareNoPackageGlobals(t *testing.T) {
 }
 
 // assignedPackageVars reports package-level vars that are written outside their
-// declaration, across the whole package (a global written in one file and read
+// declaration, across the whole library (a global written in one file and read
 // in another is exactly the bug this is looking for).
 func assignedPackageVars(t *testing.T) map[string][]string {
 	t.Helper()
 
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatalf("glob: %v", err)
-	}
-
 	declared := make(map[string]string)
 	writes := make(map[string][]string)
 
-	for _, name := range files {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
+	for _, name := range libraryFiles(t) {
 		src, err := os.ReadFile(name)
 		if err != nil {
 			t.Fatalf("read %s: %v", name, err)
@@ -167,10 +175,6 @@ func assignedPackageVars(t *testing.T) map[string][]string {
 					continue
 				}
 				for _, ident := range value.Names {
-					// A var with a value and no type is a constant in disguise
-					// (version = "dev"), but it is still reassignable by a
-					// linker flag, so track it: the check is about writes from
-					// Go code, which the scan below finds.
 					declared[ident.Name] = name
 				}
 			}
@@ -205,13 +209,4 @@ func assignedPackageVars(t *testing.T) map[string][]string {
 		}
 	}
 	return result
-}
-
-// TestVersionStampStaysReassignable pins the release workflow's contract: the
-// binary reports the injected version, so the variable must exist and stay a
-// var. The release stage re-runs this after stamping.
-func TestVersionStampStaysReassignable(t *testing.T) {
-	if version == "" {
-		t.Fatal("version is empty, want a build-time overridable placeholder")
-	}
 }

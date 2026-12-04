@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/drewlyton/tssp"
 )
 
 func parseFlagsForTest(t *testing.T, env map[string]string, args ...string) (*cliConfig, error) {
@@ -34,14 +36,14 @@ func TestCLIBarePortBackendExpandsToLoopback(t *testing.T) {
 	if !randomNamePattern.MatchString(cfg.Hostname) {
 		t.Errorf("Hostname = %q, want a generated adjective-noun-NN", cfg.Hostname)
 	}
-	if !cfg.HTTPEnabled() {
-		t.Error("HTTPEnabled() = false, want true")
+	if cfg.BackendAddr == "" {
+		t.Error("BackendAddr is empty, want an HTTP backend")
 	}
-	if cfg.HTTPS != HTTPSAuto {
+	if cfg.HTTPS != tssp.HTTPSAuto {
 		t.Errorf("HTTPS = %q, want auto", cfg.HTTPS)
 	}
-	if !cfg.EphemeralNode() {
-		t.Error("EphemeralNode() = false, want true by default")
+	if !cfg.Ephemeral {
+		t.Error("Ephemeral = false, want the CLI default of true")
 	}
 	if !cfg.PrintURL {
 		t.Error("PrintURL = false, want true by default")
@@ -59,11 +61,11 @@ func TestCLIExplicitHostnameWins(t *testing.T) {
 	if cfg.Hostname != "my-app" {
 		t.Errorf("Hostname = %q, want a sanitized label", cfg.Hostname)
 	}
-	if cfg.HTTPS != HTTPSOn {
+	if cfg.HTTPS != tssp.HTTPSOn {
 		t.Errorf("HTTPS = %q, want on", cfg.HTTPS)
 	}
-	if cfg.EphemeralNode() {
-		t.Error("EphemeralNode() = true, want false")
+	if cfg.Ephemeral {
+		t.Error("Ephemeral = true, want false")
 	}
 }
 
@@ -79,8 +81,8 @@ func TestCLITCPForwards(t *testing.T) {
 	if got := cfg.TCP[1].String(); got != "5433=127.0.0.1:5432" {
 		t.Errorf("second forward = %q", got)
 	}
-	if cfg.HTTPEnabled() {
-		t.Error("HTTPEnabled() = true for a TCP-only config")
+	if cfg.BackendAddr != "" {
+		t.Error("BackendAddr is set for a TCP-only config")
 	}
 }
 
@@ -271,9 +273,9 @@ func TestCLIConfigSurvivesContractRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseWireConfig: %v", err)
 	}
-	roundTripped, err := normalizeConfig(decoded.Config())
+	roundTripped, err := tssp.Normalize(decoded.Config())
 	if err != nil {
-		t.Fatalf("normalizeConfig: %v", err)
+		t.Fatalf("Normalize: %v", err)
 	}
 
 	if decoded.BackendAddr != cfg.BackendAddr ||

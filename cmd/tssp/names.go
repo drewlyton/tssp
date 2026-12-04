@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/drewlyton/tssp"
 )
 
 // A readable default name is better than a hostname collision: two people
@@ -71,7 +73,7 @@ func pickNumber(r io.Reader, low, high int) (int, error) {
 // appKey names the identity of one invocation: the listen surface, not the
 // target. Changing where a forward points keeps the node name; changing which
 // port it listens on is a different app and gets a different name.
-func appKey(serve string, forwards []TCPForward) string {
+func appKey(serve string, forwards []tssp.TCPForward) string {
 	if serve != "" {
 		if _, port, err := net.SplitHostPort(serve); err == nil {
 			return "serve-" + port

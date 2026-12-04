@@ -42,5 +42,5 @@ jobs:
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
             CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" go build \
               -tags ts_omit_logtail -trimpath -ldflags="-s -w" \
-              -o /tmp/tssp-"${target%/*}-${target#*/}" .
+              -o /tmp/tssp-"${target%/*}-${target#*/}" ./cmd/tssp
           done

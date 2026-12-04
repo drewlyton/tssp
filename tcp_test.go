@@ -1,20 +1,13 @@
-package main
+package tssp
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"os"
 	"strconv"
 	"testing"
 	"time"
-
-	"tailscale.com/ipn/ipnstate"
 )
 
 // fakeTailnetForTCP binds real loopback listeners so a raw TCP relay can be
@@ -147,98 +140,14 @@ func TestTCPRelayBindsEveryForwardBeforeReporting(t *testing.T) {
 	}
 }
 
-func TestParseTCPForward(t *testing.T) {
-	cases := map[string]string{
-		"5432":                "5432=127.0.0.1:5432",
-		"5432=127.0.0.1:5432": "5432=127.0.0.1:5432",
-		"5433=127.0.0.1:5432": "5433=127.0.0.1:5432",
-		" 5432 ":              "5432=127.0.0.1:5432",
-		"5432=[::1]:5432":     "5432=[::1]:5432",
-	}
-	for raw, want := range cases {
-		forward, err := parseTCPForward(raw)
-		if err != nil {
-			t.Errorf("parseTCPForward(%q): %v", raw, err)
-			continue
-		}
-		if got := forward.String(); got != want {
-			t.Errorf("parseTCPForward(%q) = %q, want %q", raw, got, want)
-		}
-	}
-}
-
-func TestParseTCPForwardRejectsBadInput(t *testing.T) {
-	for _, raw := range []string{
-		"", "0", "70000", "abc", "5432=", "5432=nothost", "=127.0.0.1:5432",
-		"5432=127.0.0.1", "5432=user@127.0.0.1:5432",
-	} {
-		if _, err := parseTCPForward(raw); err == nil {
-			t.Errorf("parseTCPForward(%q) succeeded, want error", raw)
-		}
-	}
-}
-
 func TestValidateTCPForwardsReservesHTTPPorts(t *testing.T) {
 	forwards := []TCPForward{{ListenPort: 80, Target: "127.0.0.1:8080"}}
-	if err := validateTCPForwards(forwards, true); err == nil {
+	if err := ValidateTCPForwards(forwards, true); err == nil {
 		t.Fatal("validateTCPForwards accepted port 80 alongside an HTTP backend")
 	}
 	// Without HTTP the same forward is fine: a TCP-only node owns every port.
-	if err := validateTCPForwards(forwards, false); err != nil {
+	if err := ValidateTCPForwards(forwards, false); err != nil {
 		t.Fatalf("validateTCPForwards: %v", err)
-	}
-}
-
-func TestRunningEventCarriesTCPForwards(t *testing.T) {
-	status := syntheticStatus(true, []string{"db.tailnet.ts.net"})
-	status.Self = &ipnstate.PeerStatus{DNSName: "db.tailnet.ts.net."}
-
-	event, err := runningEventFor(status, false, []TCPForward{
-		{ListenPort: 5432, Target: "127.0.0.1:5432"},
-	})
-	if err != nil {
-		t.Fatalf("runningEventFor: %v", err)
-	}
-	if event.URL != "" {
-		t.Errorf("URL = %q, want empty for a TCP-only node", event.URL)
-	}
-	if len(event.TCP) != 1 || event.TCP[0].Listen != 5432 {
-		t.Fatalf("TCP = %+v", event.TCP)
-	}
-
-	encoded, err := json.Marshal(event)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	if !bytes.Contains(encoded, []byte(`"tcp":[{"listen":5432,"target":"127.0.0.1:5432"}]`)) {
-		t.Errorf("encoded event = %s, want the tcp list", encoded)
-	}
-	// A TCP-only node must not carry an empty url key, which a supervisor
-	// would print as a broken link.
-	if bytes.Contains(encoded, []byte(`"url":""`)) {
-		t.Errorf("encoded event = %s, want url omitted", encoded)
-	}
-}
-
-func TestHTTPProxyStillWorksAlongsideTCP(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "ok")
-	}))
-	defer backend.Close()
-
-	backendURL := mustParseURL(t, backend.URL)
-	handler := proxyHandler(proxyConfig{Target: backendURL, Logf: t.Logf})
-	proxy := httptest.NewServer(handler)
-	defer proxy.Close()
-
-	response, err := proxy.Client().Get(proxy.URL + "/mixed")
-	if err != nil {
-		t.Fatalf("request: %v", err)
-	}
-	defer response.Body.Close()
-	body, _ := io.ReadAll(response.Body)
-	if string(body) != "ok" {
-		t.Errorf("body = %q", body)
 	}
 }
 
@@ -277,13 +186,4 @@ func TestStateLockCreatesTheNodeDirectory(t *testing.T) {
 	if err != nil || !info.IsDir() {
 		t.Fatalf("node directory was not created: %v", err)
 	}
-}
-
-func mustParseURL(t *testing.T, raw string) *url.URL {
-	t.Helper()
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		t.Fatalf("parse %q: %v", raw, err)
-	}
-	return parsed
 }
