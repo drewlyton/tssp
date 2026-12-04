@@ -276,3 +276,30 @@ wrapping assertion.
   call queues its `:exit_status` behind `terminate/2`, so the issue frames it as
   an observation rather than a bug.
 - **taildeploy**: adopt `New`/`Up`/`Serve` and drop its loopback-hop proxy.
+
+## Stage 4 notes: the concurrency contract
+
+`Close` is documented as not overlapping `Up`/`Serve`/`ServeTCP`. That is a
+deliberate narrowing rather than a limitation discovered late.
+
+The first attempt at making `Close` concurrent-safe published the tsnet server
+before `Start` returned, so a `Close` landing inside `Up` called tsnet's
+`Close` mid-`Start` — which tsnet forbids. It produced 14–19 data races per run
+and an occasional panic inside the importing process. Guarding every overlap
+(a lifecycle mutex, shutdown refusals in `httpServers` and `tcpRelay`, a
+close-during-bind path) cost ~125 lines and still left the invariant "no
+listener is bound after teardown" true only by construction.
+
+No consumer needs the overlap: ebb is a subprocess, and taildeploy is a
+reconciler that tears the process down. A caller that cancels its context and
+waits for `Serve` to return gets the same shutdown with none of the guards. So
+the race is removed by removing the requirement, and `doc.go` states the rule
+plus the three-line idiom that satisfies it.
+
+What remains from that work are the four bugs that are independent of
+concurrency, each pinned by a test in `lifecycle_test.go`: a failed `Up`
+released its `flock`, `tcpRelay.shutdown` panicked when reached twice, a partial
+bind left earlier listeners accepting traffic, and `httpServers.shutdown` never
+closed a listener socket at all. The server is also published only after
+`Start` returns, so ignoring the documented rule cannot reach a half-started
+backend.
