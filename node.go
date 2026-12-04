@@ -56,7 +56,8 @@ var (
 	// mistake, not a node failure.
 	ErrNoTCPForwards = errors.New("no TCP forwards configured")
 
-	// ErrAlreadyServing covers a second Serve or ServeTCP call.
+	// ErrAlreadyServing is returned by a second Serve or ServeTCP call on the
+	// same Node; close it and create a new one to serve again.
 	ErrAlreadyServing = errors.New("node is already serving")
 
 	// ErrClosed means the node has been closed and cannot be used again.
@@ -73,22 +74,42 @@ var (
 // is Running. It carries what a caller needs to advertise the node without
 // holding a tailscale status view.
 type Running struct {
-	// URL is the HTTP URL, empty for a TCP-only node.
-	URL       string
-	DNSName   string
-	IPs       []string
-	TLS       bool
-	Tags      []string
+	// URL is the HTTP URL to advertise, empty for a TCP-only node.
+	URL string
+
+	// DNSName is the joined name without its trailing dot. It is empty only
+	// when the tailnet gives the node no MagicDNS name.
+	DNSName string
+
+	// IPs are the node's tailnet addresses, in status order. Use one of these
+	// to reach a node that has no DNS name.
+	IPs []string
+
+	// TLS reports whether the HTTP listener serves HTTPS.
+	TLS bool
+
+	// Tags are the tags control applied, which can differ from Config.Tags.
+	Tags []string
+
+	// KeyExpiry is when the node's key expires, in UTC. It is zero for a
+	// tagged node, which has no expiry.
 	KeyExpiry time.Time
-	TCP       []TCPForward
+
+	// TCP is the forwards this node publishes.
+	TCP []TCPForward
 }
 
 // UserIdentity is the tailnet peer behind a request, reduced to the fields a
 // backend needs. It is the only identity value that crosses the proxy seam.
 type UserIdentity struct {
-	LoginName   string
+	// LoginName is the peer's tailnet login, for example an email address.
+	LoginName string
+
+	// DisplayName is the profile name, which the peer may not have set.
 	DisplayName string
-	UserID      int64
+
+	// UserID is the numeric tailnet user id, zero when control supplied none.
+	UserID int64
 }
 
 // Node is one Tailscale node and the listeners bound to it. Create it with
@@ -169,8 +190,12 @@ func newTailscaleServer(cfg Config, logf logger) *tsnet.Server {
 
 // Up creates the state directory, takes the per-node lock, starts tsnet, waits
 // for the node to reach Running, resolves the HTTPS plan, and snapshots the
-// identity Serve will advertise. It returns once the node is usable; Serve
+// identity the accessors report. It returns once the node is usable; Serve
 // binds afterwards so a caller can read the DNS name before advertising it.
+//
+// If ctx ends first, Up returns ctx.Err(): the node is not usable, and a caller
+// that treated that as success would only find out later from Serve. Call Close
+// afterwards either way.
 func (n *Node) Up(ctx context.Context) error {
 	n.mu.Lock()
 	if n.closed {
@@ -394,6 +419,11 @@ func (n *Node) publishAuthURL(url string) {
 // Serve binds the HTTP listener described by the plan Up resolved, plus every
 // configured TCP forward, then reports Running and blocks. A nil handler is a
 // configuration error rather than a request for ServeTCP.
+//
+// Serve is single-shot: a second call returns ErrAlreadyServing. A bind failure
+// leaves the node unservable, because listeners may already be bound and there
+// is no longer a single moment at which everything is bound, so the caller
+// closes this Node and creates a new one.
 func (n *Node) Serve(ctx context.Context, handler http.Handler) error {
 	if handler == nil {
 		return fmt.Errorf("%w: a nil handler requests no HTTP listener; use ServeTCP", ErrConfig)
@@ -416,7 +446,8 @@ func (n *Node) Serve(ctx context.Context, handler http.Handler) error {
 }
 
 // ServeTCP is the HTTP-less variant. It binds every configured forward and
-// blocks, and is the whole surface for a node with no HTTP front door.
+// blocks, and is the whole surface for a node with no HTTP front door. It is
+// single-shot in the same way as Serve.
 func (n *Node) ServeTCP(ctx context.Context) error {
 	if len(n.cfg.TCP) == 0 {
 		return ErrNoTCPForwards
@@ -579,15 +610,25 @@ func (n *Node) WhoIs(ctx context.Context, remoteAddr string) (UserIdentity, erro
 	}, nil
 }
 
+// StateDir is the base directory the node was configured with. The node's own
+// files live in <StateDir>/<Hostname>.
 func (n *Node) StateDir() string { return n.cfg.StateDir }
 
+// Hostname is the sanitized name requested at New, which is not necessarily the
+// name the node joined with: control may suffix a collision. DNSName has the
+// authoritative value once Up has returned.
 func (n *Node) Hostname() string { return n.cfg.Hostname }
 
-// URL is the advertised HTTP URL, empty for a TCP-only node.
+// URL is the advertised HTTP URL, empty for a TCP-only node and before Up.
 func (n *Node) URL() string { return n.running.URL }
 
+// DNSName is the joined name without its trailing dot, for example
+// preview.tailnet.ts.net. It is empty before Up and when the tailnet gives the
+// node no MagicDNS name.
 func (n *Node) DNSName() string { return n.running.DNSName }
 
+// IPs is a copy of the node's tailnet addresses, empty before Up. They are
+// usable even when the node has no DNS name.
 func (n *Node) IPs() []string { return append([]string(nil), n.running.IPs...) }
 
 // Tags returns the tags control actually applied, which can differ from the

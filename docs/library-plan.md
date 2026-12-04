@@ -1,6 +1,7 @@
 # Turning tssp into a library
 
-Status: stages 0-2 landed; the package split is in the tree. Stages 3-4 remain.
+Status: stages 0-3 landed; the package split, the docs, and the external tests
+are in the tree. Stage 4 (review) remains.
 Consumers: the `tssp` CLI (this repo), `taildeploy` (in-process), `ebb_server`
 (subprocess, unchanged wire contract).
 
@@ -225,17 +226,35 @@ cannot recompute without duplicating library rules, and a duplicate would drift:
   reservation check, and the CLI reports the same collision before it creates a
   node rather than after enrollment.
 - `RunningFromStatus(*ipnstate.Status, bool, []TCPForward) (Running, error)` —
-  `Up` uses it to take its snapshot. The frozen contract test renders a status
-  view through the CLI's `runningEventFor`, which is this function plus the wire
-  rendering; keeping one implementation is what makes the two byte-compatible.
+  exported at first, then reverted to the unexported `runningFromStatus`: the
+  CLI renders from the `OnServing` snapshot rather than from a status view, so
+  nothing outside the package called it, and the listing above never named it.
+  The snapshot is taken once, in `Up`; the CLI's `runningEventFor` is the wire
+  rendering of the `Running` value it is handed.
 
-Two smaller notes. `runningEventFor` is now a CLI helper over
-`RunningFromStatus`; production renders only the `OnServing` snapshot.
 `realtailnet_test.go` stays in `package tssp` rather than `tssp_test`, because
 the planned surface has no dialer and the test's round trip has to reach the
 node's userspace netstack (`node.server.Dial`); a `tssp_test` version would need
 an exported `Dial`, which this plan does not list. If a dialer is added in a
 later stage, the test should move to the external test package.
+
+### Stage 3 notes: where the implementation deviated
+
+`docs` work found one stale statement, fixed here rather than in code: the
+Stage 2 notes listed `RunningFromStatus` as exported, and `cc7f1c1` had already
+kept it unexported, because the CLI renders the `OnServing` snapshot and never
+needs the status-to-`Running` conversion. The note above now says so.
+
+Two README statements were invalidated by the split and are corrected there:
+"Scope" claimed one node per process (the library allows one per state
+directory, many per process) and a `CGO_ENABLED=0` package requirement (it is
+the shipping binary's build decision), and the `go install` pin named v0.3.2,
+a tag that predates `cmd/` and therefore has no installable command.
+
+Nothing was missing from the error taxonomy: the eight sentinels in this plan
+are the eight the package exports. `api_test.go` keeps that true with a table
+over all of them plus a source scan, so a ninth cannot be added without a
+wrapping assertion.
 
 ## Follow-ups outside this repo
 

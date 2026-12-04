@@ -1,6 +1,3 @@
-// Package proxy is the reverse proxy tssp and its callers put in front of a
-// local backend on a tailnet node. It is a sibling of the node package so a
-// caller can use either without the other.
 package proxy
 
 import (
@@ -17,19 +14,30 @@ import (
 
 var errNoUserIdentity = errors.New("peer has no tailnet user identity")
 
-// Config describes one reverse proxy. Target is the backend; Identity turns a
-// tailnet peer into headers for it, and is nil when the request is forwarded
-// unchanged. WhoIs resolves the peer behind a remote address, and Logf
-// receives per-request diagnostics (nil discards them).
+// Config describes one reverse proxy. Target is required. Identity, WhoIs, and
+// Logf are optional; see the field documentation for what each one changes.
 type Config struct {
-	Target   *url.URL
+	// Target is the backend the request is forwarded to.
+	Target *url.URL
+
+	// Identity turns the tailnet peer into headers for the backend. Nil
+	// forwards the request unchanged, identity headers and all.
 	Identity *tssp.IdentityConfig
-	WhoIs    func(context.Context, string) (tssp.UserIdentity, error)
-	Logf     func(format string, args ...any)
+
+	// WhoIs resolves the peer behind a connection's remote address. It is
+	// required when injection is enabled, because a peer that cannot be named
+	// is rejected rather than forwarded anonymously; Node.WhoIs is the
+	// resolver for a node in this process.
+	WhoIs func(context.Context, string) (tssp.UserIdentity, error)
+
+	// Logf receives per-request diagnostics, including why a request was
+	// rejected. Nil discards them.
+	Logf func(format string, args ...any)
 }
 
 // Handler builds the reverse proxy. It is self-contained: it references no
-// node state, so the node package never depends on it.
+// node state, so the node package never depends on it, and one handler can be
+// built per backend without coordinating with a Node.
 func Handler(cfg Config) http.Handler {
 	reverseProxy := httputil.NewSingleHostReverseProxy(cfg.Target)
 	// SSE must reach the browser on each upstream write, not on a buffer flush.

@@ -15,6 +15,10 @@ One invocation is one tailnet node. `tssp` binds the tailnet listeners first,
 then reports the real address. Until the HTTP service answers, requests receive
 `502 Bad Gateway`; that is the readiness signal.
 
+The node is also a Go library. The CLI and the stdin contract are front ends
+over `github.com/drewlyton/tssp`, which runs one node and serves whatever
+handler the caller gives it. See [Use as a library](#use-as-a-library).
+
 There are two front ends over one core:
 
 - **CLI** (`tssp --serve 3000`) for a person.
@@ -114,17 +118,20 @@ run it, clear the quarantine flag once:
 xattr -d com.apple.quarantine /usr/local/bin/tssp
 ```
 
+To embed the node in a Go program instead of installing the binary, see
+[Use as a library](#use-as-a-library).
+
 ### go install
 
 ```sh
 go install github.com/drewlyton/tssp/cmd/tssp@latest
-# or pin a release:
-go install github.com/drewlyton/tssp/cmd/tssp@v0.3.2
 ```
 
-Requires Go 1.27.4 or newer, and `$(go env GOPATH)/bin` on `PATH`. `go install`
-cannot pass build tags, so this build does not include `ts_omit_logtail`; use a
-release archive when the node must not upload logs.
+Pinning works too, as long as the tag ships `cmd/`: the v0.3.x tags predate the
+package split and have no such package. `go install` cannot pass build tags, so
+this build does not include `ts_omit_logtail`; use a release archive when the
+node must not upload logs. Requires Go 1.27.4 or newer, and `$(go env GOPATH)/bin`
+on `PATH`.
 
 ### Build from source
 
@@ -160,6 +167,76 @@ Point `--serve` at an address reachable from inside the container, and give it a
 writable `--state-dir` on a volume so the node survives a restart. An official
 image is not published yet; copy the binary into a base image, or build it in a
 multi-stage Dockerfile with the source build above.
+
+## Use as a library
+
+The module root is `package tssp`: one Tailscale node and its listeners, with no
+supervision, no application configuration, and no proxy of its own. Put
+`github.com/drewlyton/tssp/proxy` in front of an ordinary HTTP backend, or pass
+any `http.Handler` you like.
+
+```sh
+go get github.com/drewlyton/tssp
+```
+
+```go
+node, err := tssp.New(tssp.Config{
+	StateDir: "/var/lib/tssp",
+	Hostname: "preview",
+	AuthKey:  os.Getenv("TS_AUTHKEY"),
+})
+if err != nil {
+	log.Fatal(err)
+}
+defer node.Close()
+
+ctx, cancel := context.WithCancel(context.Background())
+defer cancel()
+
+// Up enrolls the node and resolves its name; Serve binds afterwards.
+if err := node.Up(ctx); err != nil {
+	log.Fatal(err)
+}
+
+handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	fmt.Fprintf(w, "hello from %s\n", node.DNSName())
+})
+
+log.Printf("serving on %s", node.DNSName())
+if err := node.Serve(ctx, handler); err != nil {
+	log.Fatal(err)
+}
+```
+
+`Up` is separate from `Serve` so a caller can read the DNS name before binding,
+and can hand that name to the thing it is about to serve. `Close` drains the
+listeners, releases the node directory, and does not log out, so a restart
+reuses the name and URL. `Serve` and `ServeTCP` are single-shot. The rest of the
+contract is on [pkg.go.dev](https://pkg.go.dev/github.com/drewlyton/tssp).
+
+Ephemerality defaults differently at each layer, on purpose:
+
+| Layer | Default | Why |
+|---|---|---|
+| `tssp.Config` | `false` (durable) | A library node should survive its host process restarting. |
+| Wire contract (`ephemeral` omitted) | `true` | Unchanged and pinned: existing supervisors keep the behaviour they had. |
+| CLI flags | `true` | A CLI process *is* the node, so reaping it after it dies is correct. |
+
+The layers disagree because they disagree about who owns the node's lifetime: an
+importing program outlives the node's listeners, while a CLI process ends with
+them.
+
+Compatibility notes for an importer:
+
+- The Go version in `go.mod` is a compatibility surface, not a suggestion. An
+  import that raises it raises it for everyone downstream.
+- `ts_omit_logtail` and `CGO_ENABLED=0` are the importing binary's build
+  decision, not the library's.
+- One `Node` per state directory per machine. A second one on the same directory
+  fails with `ErrLocked` instead of corrupting `tailscaled.state`; many nodes in
+  one process are fine when each has its own directory.
+- There is no major version tag yet, so `Config` fields and the wire contract can
+  still change. Pin a commit or a `v0.x` tag.
 
 ## Quick start
 
@@ -528,17 +605,20 @@ Stop with `SIGTERM` or by closing stdin.
 ```sh
 go test ./...
 go test -race ./...
+go test -tags tailscale -run '^$' ./...   # compile the tagged smoke test
 ```
 
-The hermetic suite covers config parsing and validation, CLI flag handling,
-hostname sanitization, HTTPS planning, login/QR event deduplication, identity
-injection and stripping, SSE flushing, websocket upgrades, `Host` preservation,
-`X-Forwarded-Proto` in both TLS and plain modes, listener bind order, `running`
-only after both binds, listener-death reporting, raw TCP forwarding (byte
-relay, unreachable target, half-close), the state-directory lock, and the
-human CLI output. Proxy tests use loopback
-`httptest` servers with an injected fake `WhoIs`; listener tests use in-process
-loopback listeners.
+Each library package has its tests beside it: config validation and hostname
+sanitization in `tssp`, the node lifecycle, listener bind order, `running` only
+after both binds, listener-death reporting, raw TCP forwarding (byte relay,
+unreachable target, half-close), and the state-directory lock in `tssp`, the
+proxy behaviour (identity injection and stripping, SSE flushing, websocket
+upgrades, `Host` preservation, `X-Forwarded-Proto` in both TLS and plain modes)
+in `tssp/proxy`, and CLI flags, event rendering, and the frozen NDJSON contract
+in `cmd/tssp`. The external `tssp_test` package holds the documented-API
+assertions and the compiled examples. Proxy tests use loopback `httptest`
+servers with an injected fake `WhoIs`; listener tests use in-process loopback
+listeners.
 
 The real-tailnet smoke test is behind a build tag because it needs a tagged auth
 key and creates an externally visible node. It drives `serve` (plan, bind, emit
@@ -557,12 +637,17 @@ client; the test retries once the certificate is cached.
 
 ## Scope
 
-- Proxy only; the target application is someone else's process.
-- One node per process, one HTTP service, one set of TCP forwards.
+The library becomes one node and serves one handler or one set of TCP forwards;
+the CLI is one process over that node.
+
+- No supervision of the target application; it is someone else's process.
+- One Node per state directory and per machine.
+- One HTTP service and one set of TCP forwards per node.
 - HTTP/HTTPS plus raw TCP. No UDP.
 - No path routing or multiple HTTP services; use `tailscale serve` for that.
 - No logout, no management API, no persisted application config.
-- linux and macOS (amd64/arm64), `CGO_ENABLED=0`.
+- linux and macOS (amd64/arm64). Release binaries are built with
+  `CGO_ENABLED=0`.
 - No Funnel, so nothing is ever exposed to the public internet.
 
 ## License
