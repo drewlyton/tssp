@@ -13,15 +13,17 @@ type TCPForward struct {
 	Target string
 }
 
-// String renders the forward in the grammar the CLI's --tcp flag accepts.
+// String renders the forward in the port=target grammar the CLI's --tcp flag
+// accepts, so a caller can log a forward and get back something it can pass in.
 func (f TCPForward) String() string {
 	return fmt.Sprintf("%d=%s", f.ListenPort, f.Target)
 }
 
-// ValidateTCPForwards rejects duplicates and, when an HTTP listener will be
-// bound, the ports it needs. The HTTP check lives here rather than in Normalize
-// because only Serve knows whether a handler was supplied; the CLI asks for the
-// same check early, once it knows it will serve a backend.
+// ValidateTCPForwards rejects a forward list that cannot be bound: two entries
+// on the same port, or, when httpEnabled, a port the HTTP listener needs.
+// httpEnabled is the caller's statement that it will serve a handler, because
+// only the caller knows whether one exists; Normalize runs the same check with
+// false, so a TCP-only node may publish 80 and 443.
 func ValidateTCPForwards(forwards []TCPForward, httpEnabled bool) error {
 	seen := make(map[int]struct{}, len(forwards))
 	for _, forward := range forwards {

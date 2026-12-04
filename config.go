@@ -19,7 +19,8 @@ const (
 )
 
 // ErrConfig marks a failure that no restart will fix: the configuration is
-// wrong, or it asks for a tailnet feature that is missing.
+// wrong, or it asks for a tailnet feature that is missing. It is the category a
+// caller maps to a fatal exit status.
 var ErrConfig = errors.New("config")
 
 // HTTPSMode is the requested certificate policy. The zero value is HTTPSAuto,
@@ -27,11 +28,20 @@ var ErrConfig = errors.New("config")
 type HTTPSMode int
 
 const (
+	// HTTPSAuto serves TLS when the tailnet has MagicDNS and certificate
+	// domains, and plain HTTP on :80 with a one-line warning when it does not.
 	HTTPSAuto HTTPSMode = iota
+
+	// HTTPSOn requires TLS. Up waits briefly for a netmap that is still
+	// catching up, then fails with ErrHTTPSUnavailable instead of degrading.
 	HTTPSOn
+
+	// HTTPSOff serves plain HTTP on :80 even when the tailnet could serve TLS.
 	HTTPSOff
 )
 
+// String renders the mode in the spelling Config and the CLI accept: auto, on,
+// or off. An unknown value renders as auto, which is what Up would use.
 func (m HTTPSMode) String() string {
 	switch m {
 	case HTTPSOn:
@@ -47,18 +57,46 @@ func (m HTTPSMode) String() string {
 // supervisor's wire form lives in the CLI, because the supervisor contract and
 // a library caller deliberately disagree about defaults such as ephemerality.
 type Config struct {
-	// StateDir is required. Nodes live in <StateDir>/<hostname>.
-	StateDir   string
-	Hostname   string
-	AuthKey    string
+	// StateDir is required. Nodes live in <StateDir>/<hostname>, so this is
+	// also what separates one node from another on the same machine.
+	StateDir string
+
+	// Hostname is the name to join with. It is sanitized to a DNS label, and
+	// control may suffix a collision, so read the joined name back from
+	// DNSName after Up rather than assuming this value.
+	Hostname string
+
+	// AuthKey registers the node without a browser. Empty means interactive
+	// login, and OnLoginURL is then the only way to learn where to send the
+	// user.
+	AuthKey string
+
+	// ControlURL is a non-default coordination server, for example Headscale.
+	// Empty uses the Tailscale default.
 	ControlURL string
-	HTTPS      HTTPSMode
-	Tags       []string
-	TCP        []TCPForward
-	Identity   *IdentityConfig
+
+	// HTTPS is the certificate policy. The zero value is HTTPSAuto, which
+	// serves TLS when the tailnet can and plain HTTP with a warning when it
+	// cannot.
+	HTTPS HTTPSMode
+
+	// Tags are ACL tags to request, not tags the node is guaranteed to carry:
+	// control applies one only when tagOwners allows the requester to own it.
+	// Tags reports what was actually applied.
+	Tags []string
+
+	// TCP lists raw TCP forwards to publish on the node. Serve and ServeTCP
+	// bind them; nothing else in the package uses them.
+	TCP []TCPForward
+
+	// Identity describes the peer headers a handler wants. The package does
+	// not inject them: it validates them here so the caller can hand the same
+	// value to proxy.Handler.
+	Identity *IdentityConfig
 
 	// Ephemeral is false by default: a library node should survive its host
-	// process restarting.
+	// process restarting. The CLI and the wire contract default the other way
+	// on purpose, because a CLI process is the node.
 	Ephemeral bool
 
 	// Verbose keeps per-connection diagnostics that are otherwise dropped.
@@ -67,24 +105,46 @@ type Config struct {
 	// Logf receives human diagnostics. Nil discards them.
 	Logf func(format string, args ...any)
 
-	// OnLoginURL is called once per distinct auth URL. Nil disables it.
+	// OnLoginURL is called once per distinct auth URL, from the node's own
+	// goroutine. Nil disables it.
 	OnLoginURL func(url string)
 
-	// OnServing is called once per Serve/ServeTCP after every bind succeeded.
+	// OnServing is called once per Serve/ServeTCP after every bind succeeded,
+	// on the goroutine that made the call. Nil disables it.
 	OnServing func(Running)
 }
 
-// IdentityConfig controls how tssp turns a tailnet peer into headers for the
-// backend. Names and prefixes are configurable because tssp replaces gateways
-// with different downstream conventions.
+// IdentityConfig describes how a tailnet peer becomes headers for a backend.
+// Names and prefixes are configurable because tssp replaces gateways with
+// different downstream conventions, and the package invents no defaults for
+// them.
 type IdentityConfig struct {
-	LoginHeader   string
-	NameHeader    string
-	UserIDHeader  string
-	SecretHeader  string
-	Secret        string
+	// LoginHeader receives the peer's login name. Empty disables injection:
+	// Normalize drops the identity, nothing is stripped, and no peer is
+	// resolved.
+	LoginHeader string
+
+	// NameHeader receives the display name, when the peer has one.
+	NameHeader string
+
+	// UserIDHeader receives the numeric tailnet user id, when it is non-zero.
+	UserIDHeader string
+
+	// SecretHeader receives Secret verbatim, for a backend that expects its
+	// own shared secret rather than an identity.
+	SecretHeader string
+
+	// Secret is the value written to SecretHeader. Empty leaves the header
+	// unset instead of sending a blank one.
+	Secret string
+
+	// StripPrefixes are header-name prefixes removed from an incoming request
+	// before injection. Matching is case-insensitive.
 	StripPrefixes []string
-	StripHeaders  []string
+
+	// StripHeaders are header names removed from an incoming request before
+	// injection. Matching is case-insensitive.
+	StripHeaders []string
 }
 
 // Normalize validates and normalizes a Config without touching the disk, the
