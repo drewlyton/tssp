@@ -211,9 +211,21 @@ passing.
 
 ## Follow-ups outside this repo
 
-- **ebb**: `scripts/build-tssp.sh` must install `.../cmd/tssp@<version>`, and
-  `scripts/docker-smoke-test.sh` greps for a message that no longer exists
-  (`control server unreachable or node not authorized` was replaced by
-  `still connecting to the Tailscale control plane` with a 30s grace, so its 15s
-  sleep no longer sees any warning). Filed as an issue against ebb.
+- **ebb** ([ebbjs/ebbjs#1035](https://github.com/ebbjs/ebbjs/issues/1035)):
+  `scripts/build-tssp.sh` installs `github.com/drewlyton/tssp@v0.1.0` and must
+  switch to `.../cmd/tssp@<the first release that ships cmd/>`; the version
+  literal appears in three places (the script default, its usage example, and
+  `ebb_server/Dockerfile`) and must move in one commit.
+
+  The bump also surfaces two pre-existing problems, neither caused by this
+  change. First, ebb pins **v0.1.0**, which predates `c6c66ee`: against v0.1.0
+  the smoke test's `control server unreachable or node not authorized` grep
+  matches with a 5s grace, but `v0.3.3` and later emit `still connecting to the
+  Tailscale control plane (backend state: %s); retrying` after 30s. The smoke
+  test sleeps 15s and its control URL is a dead port, so neither alternative can
+  match — the check breaks on the bump, not today. Second, `node.ex` restarts
+  every exit status except 78, so a clean stdin-close exit 0 is classified as a
+  retry; that is unreachable through current code because the only `stop_child`
+  call queues its `:exit_status` behind `terminate/2`, so the issue frames it as
+  an observation rather than a bug.
 - **taildeploy**: adopt `New`/`Up`/`Serve` and drop its loopback-hop proxy.
