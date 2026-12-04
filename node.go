@@ -234,10 +234,11 @@ func (n *Node) Up(ctx context.Context) error {
 	n.lock = lock
 	n.mu.Unlock()
 
+	// tsnet requires that its Close never runs before or concurrently with its
+	// Start, so the server becomes closable only once Start has returned. That
+	// is why Close is documented as not overlapping Up: an overlap here would
+	// hand teardown a backend that is still initializing.
 	server := newTailscaleServer(n.cfg, n.logf)
-	n.mu.Lock()
-	n.server = server
-	n.mu.Unlock()
 	if err := server.Start(); err != nil {
 		// A start failure is local setup: an unusable state directory, a
 		// missing log policy, or a backend initialization failure. Restarting
@@ -245,6 +246,9 @@ func (n *Node) Up(ctx context.Context) error {
 		// configuration error instead of hot-looping.
 		return classify(ErrConfig, fmt.Errorf("start tsnet: %w", err))
 	}
+	n.mu.Lock()
+	n.server = server
+	n.mu.Unlock()
 
 	client, err := server.LocalClient()
 	if err != nil {
@@ -579,9 +583,17 @@ func (n *Node) beginServing() error {
 // bindHTTP binds every listener in the plan before reporting, so a caller
 // never advertises a URL or port that cannot accept a connection.
 func (n *Node) bindHTTP(tn tailnetListener, handler http.Handler) error {
+	if tn == nil {
+		return ErrClosed
+	}
+
 	n.mu.Lock()
 	plan, servers, relay := n.plan, n.servers, n.relay
 	n.mu.Unlock()
+
+	if servers == nil || relay == nil {
+		return ErrClosed
+	}
 
 	if plan.TLS {
 		tlsListener, err := tn.ListenTLS("tcp", listenAddrHTTPS)
@@ -618,9 +630,17 @@ func (n *Node) bindHTTP(tn tailnetListener, handler http.Handler) error {
 }
 
 func (n *Node) bindTCP(tn tailnetListener) error {
+	if tn == nil {
+		return ErrClosed
+	}
+
 	n.mu.Lock()
 	relay := n.relay
 	n.mu.Unlock()
+
+	if relay == nil {
+		return ErrClosed
+	}
 
 	if err := relay.serve(tn, n.cfg.TCP); err != nil {
 		return err
@@ -644,7 +664,9 @@ func (n *Node) wait(ctx context.Context) error {
 	n.mu.Unlock()
 
 	if servers == nil || relay == nil {
-		return ErrNotUp
+		// Only Close clears these, so reaching here means the caller asked the
+		// node to stop, which is a clean exit rather than a missing Up.
+		return nil
 	}
 
 	select {
@@ -674,7 +696,11 @@ func (n *Node) Close() error {
 		return nil
 	}
 	n.closed = true
-	close(n.done)
+	// A Node built by a helper may have no done channel; closing a nil channel
+	// panics, and Close is the one call a caller is told to always make.
+	if n.done != nil {
+		close(n.done)
+	}
 	n.mu.Unlock()
 
 	n.teardown()
@@ -798,14 +824,20 @@ type tailnetListener interface {
 type httpServers struct {
 	logf    logger
 	verbose bool
+	// A listener that stops serving usually means the node needs to reconnect,
+	// so Serve takes the error and a fresh process tries again.
+	errs chan error
+
+	// mu guards the two slices. Bind and shutdown run on the Serve goroutine
+	// in the documented order, but a bind failure unwinds through shutdown
+	// while a listener goroutine may still report, so the copy is taken under
+	// a lock rather than relied on to be single-threaded.
+	mu      sync.Mutex
 	servers []*http.Server
 	// listeners are kept so shutdown closes the socket itself. A server that
 	// is only Shutdown can keep accepting for the length of the drain, and a
 	// listener bound before a later bind failed would otherwise never close.
 	listeners []net.Listener
-	// A listener that stops serving usually means the node needs to reconnect,
-	// so Serve takes the error and a fresh process tries again.
-	errs chan error
 }
 
 func (h *httpServers) start(listener net.Listener, handler http.Handler) {
@@ -816,8 +848,10 @@ func (h *httpServers) start(listener net.Listener, handler http.Handler) {
 		IdleTimeout:       idleTimeout,
 		ErrorLog:          serverErrorLog(h.logf, h.verbose),
 	}
+	h.mu.Lock()
 	h.servers = append(h.servers, httpServer)
 	h.listeners = append(h.listeners, listener)
+	h.mu.Unlock()
 
 	go func() {
 		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -861,13 +895,18 @@ func (w serverErrorWriter) Write(p []byte) (int, error) {
 // redundant: Shutdown waits for in-flight requests, and a listener left open
 // during that wait keeps accepting new ones.
 func (h *httpServers) shutdown() {
+	h.mu.Lock()
+	servers, listeners := h.servers, h.listeners
+	h.servers, h.listeners = nil, nil
+	h.mu.Unlock()
+
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
-	for _, httpServer := range h.servers {
+	for _, httpServer := range servers {
 		_ = httpServer.Shutdown(ctx)
 	}
-	for _, listener := range h.listeners {
+	for _, listener := range listeners {
 		_ = listener.Close()
 	}
 }

@@ -32,8 +32,10 @@ type tcpRelay struct {
 	// Serve still inside bindTCP, and closing the channel twice would panic
 	// inside the importing program.
 	shutdownOnce sync.Once
-	// listeners are kept so a bind that fails partway can close the ones that
-	// succeeded instead of leaving a published port accepting connections.
+	// mu guards listeners, because serve appends under it and shutdown copies
+	// under it. The two are ordered by the caller's own lifecycle, but a bind
+	// failure unwinds through shutdown from a different frame than serve
+	// appended in, so the slice is not trusted to be single-threaded.
 	mu        sync.Mutex
 	listeners []net.Listener
 }
@@ -167,6 +169,7 @@ func (r *tcpRelay) shutdown(timeout time.Duration) {
 
 		r.mu.Lock()
 		listeners := r.listeners
+		r.listeners = nil
 		r.mu.Unlock()
 		closeAll(listeners)
 

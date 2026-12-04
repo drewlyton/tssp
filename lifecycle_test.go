@@ -44,51 +44,45 @@ func TestFailedUpReleasesTheLock(t *testing.T) {
 	lock.release()
 }
 
-// Close while Up is still enrolling must not panic, must not deadlock, and must
-// leave Up reporting why it did not finish.
-func TestCloseDuringUpIsSafe(t *testing.T) {
+// Close after a cancelled Up must be safe and must not panic, and a failed Up
+// must leave the node closable rather than half-torn-down. Doc comments forbid
+// running Close concurrently with Up, so this exercises the ordered path the
+// contract does support: Up ends, then Close.
+func TestCloseAfterCancelledUpIsSafe(t *testing.T) {
 	for i := 0; i < 5; i++ {
-		dir := t.TempDir()
 		node, err := New(Config{
-			StateDir: dir, Hostname: "race",
+			StateDir: t.TempDir(), Hostname: "ordered",
 			ControlURL: "http://127.0.0.1:1",
 		})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
 
-		upDone := make(chan error, 1)
-		go func() { upDone <- node.Up(context.Background()) }()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
 
-		// Wait for Up to have taken the lock, so Close really does overlap the
-		// enrol path rather than racing an empty node.
-		deadline := time.Now().Add(10 * time.Second)
-		for {
-			if _, err := acquireStateLock(filepath.Join(dir, "race")); errors.Is(err, ErrLocked) {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("Up never took the lock")
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-
-		if err := node.Close(); err != nil {
-			t.Fatalf("Close during Up: %v", err)
+		if err := node.Up(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Up on a cancelled context = %v, want context.Canceled", err)
 		}
 		if err := node.Close(); err != nil {
-			t.Fatalf("second Close during Up: %v", err)
+			t.Fatalf("Close after a failed Up: %v", err)
 		}
-
-		select {
-		case <-upDone:
-		case <-time.After(10 * time.Second):
-			t.Fatal("Up never returned after Close")
+		if err := node.Close(); err != nil {
+			t.Fatalf("second Close: %v", err)
 		}
-
 		if got := node.URL(); got != "" {
-			t.Errorf("URL after a closed Up = %q, want empty", got)
+			t.Errorf("URL after Close = %q, want empty", got)
 		}
+	}
+}
+
+// Close is documented as always callable, so it must not panic on a node whose
+// shutdown channel was never set up: a helper-built node, or a future caller
+// that fails before New finishes.
+func TestCloseOnAPartiallyBuiltNodeDoesNotPanic(t *testing.T) {
+	node := &Node{}
+	if err := node.Close(); err != nil {
+		t.Fatalf("Close on an empty Node: %v", err)
 	}
 }
 

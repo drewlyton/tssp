@@ -282,13 +282,16 @@ func testServingNode(t *testing.T, cfg Config, tn tailnetListener, status *ipnst
 	}
 
 	node := &Node{
-		cfg:     cfg,
-		logf:    t.Logf,
-		listen:  tn,
-		plan:    plan,
-		running: running,
-		servers: &httpServers{logf: t.Logf, errs: make(chan error, 1)},
-		relay:   newTCPRelay(t.Logf),
+		cfg:           cfg,
+		logf:          t.Logf,
+		listen:        tn,
+		plan:          plan,
+		running:       running,
+		servers:       &httpServers{logf: t.Logf, errs: make(chan error, 1)},
+		relay:         newTCPRelay(t.Logf),
+		done:          make(chan struct{}),
+		backendFailed: make(chan struct{}),
+		loginURLs:     make(map[string]struct{}),
 	}
 	t.Cleanup(func() {
 		node.servers.shutdown()
