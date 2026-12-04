@@ -182,13 +182,27 @@ duplicate TCP ports, identity header names), the CLI (backend address shape,
 resolution), and `Serve` (TCP ports colliding with 80/443, which is only knowable
 once a handler is supplied).
 
-Exit-code mapping is by error type, not by call site, because a `Serve`-time
-port collision is still a configuration error: `ErrConfig`, `ErrLocked`,
-`ErrHTTPSUnavailable`, `ErrAuthRejected` → 78; everything else → 1; usage → 64.
+Exit-code mapping is by error type, not by call site: `ErrConfig`, `ErrLocked`,
+`ErrHTTPSUnavailable`, `ErrAuthRejected` → 78; everything else → 1. `exitUsage`
+(64) covers only the no-config-on-a-terminal case; a bad flag is a config error
+and exits 78, which is unchanged from before the split.
 
 The library never reads the environment, never inspects `os.Args`, never
 installs a signal handler, and never calls `os.Exit`. A test enforces this by
 scanning the library packages.
+
+Two wire-path rules stay in the CLI because they are only knowable before a node
+exists: "backend_addr or at least one tcp forward is required", and the
+reservation of ports 80/443 when an HTTP backend is configured. Both are checked
+in `ParseWireConfig`, because `Up` creates the state directory, takes the flock,
+and enrolls — a configuration error found in `Serve` has already spent a
+single-use auth key. `Serve` re-checks the port collision for a library caller,
+which never passes through the wire path.
+
+A config with several independent mistakes may now report a different one first
+than the old single `parseConfig` did, because validation is split between the
+wire form and `tssp.Normalize`. Single-error messages and every exit status are
+unchanged.
 
 ## Implementation stages
 

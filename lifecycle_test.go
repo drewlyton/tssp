@@ -127,3 +127,36 @@ func TestRelayShutdownIsIdempotent(t *testing.T) {
 	relay.shutdown(time.Second)
 	relay.shutdown(time.Second)
 }
+
+// A closed node must say so. Leaving the client behind made WhoIs return a raw
+// tsnet error like "use of closed network connection", which a caller cannot
+// classify as a shutdown.
+func TestWhoIsReportsClosedAndNotUp(t *testing.T) {
+	node, err := New(Config{StateDir: t.TempDir(), Hostname: "whois"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	if _, err := node.WhoIs(context.Background(), "127.0.0.1:1"); !errors.Is(err, ErrNotUp) {
+		t.Errorf("WhoIs before Up = %v, want ErrNotUp", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := node.Up(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Up on a cancelled context = %v", err)
+	}
+
+	// A failed Up leaves the node usable only for Close, so this is still the
+	// "never came up" case rather than a closed one.
+	if _, err := node.WhoIs(context.Background(), "127.0.0.1:1"); !errors.Is(err, ErrNotUp) {
+		t.Errorf("WhoIs after a failed Up = %v, want ErrNotUp", err)
+	}
+
+	if err := node.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := node.WhoIs(context.Background(), "127.0.0.1:1"); !errors.Is(err, ErrClosed) {
+		t.Errorf("WhoIs after Close = %v, want ErrClosed", err)
+	}
+}

@@ -293,9 +293,12 @@ func testServingNode(t *testing.T, cfg Config, tn tailnetListener, status *ipnst
 		backendFailed: make(chan struct{}),
 		loginURLs:     make(map[string]struct{}),
 	}
+	// Capture the two objects now: a test that closes the node nils the
+	// fields, and cleanup must not dereference them through the Node.
+	servers, relay := node.servers, node.relay
 	t.Cleanup(func() {
-		node.servers.shutdown()
-		node.relay.shutdown(time.Second)
+		servers.shutdown()
+		relay.shutdown(time.Second)
 	})
 	return node, &served
 }

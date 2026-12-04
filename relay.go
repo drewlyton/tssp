@@ -28,9 +28,9 @@ type tcpRelay struct {
 	ctx     context.Context
 	closing chan struct{}
 
-	// shutdownOnce makes shutdown idempotent. Close can run concurrently with a
-	// Serve still inside bindTCP, and closing the channel twice would panic
-	// inside the importing program.
+	// shutdownOnce makes shutdown idempotent. It is defence in depth for a
+	// caller that breaks the sequential rule, because the failure mode is a
+	// panic inside the importing program rather than an error it can handle.
 	shutdownOnce sync.Once
 	// mu guards listeners, because serve appends under it and shutdown copies
 	// under it. The two are ordered by the caller's own lifecycle, but a bind
@@ -160,8 +160,8 @@ func (r *tcpRelay) report(err error) {
 }
 
 // shutdown stops new connections, waits briefly for in-flight relays, then
-// aborts whatever is left. It is safe to call more than once and concurrently
-// with serve, because Close and Serve can overlap.
+// aborts whatever is left. It tolerates a second call because a panic is not
+// something an embedding program can recover from gracefully.
 func (r *tcpRelay) shutdown(timeout time.Duration) {
 	r.shutdownOnce.Do(func() {
 		close(r.closing)

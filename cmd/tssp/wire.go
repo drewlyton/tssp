@@ -88,10 +88,6 @@ func ParseWireConfig(data []byte) (WireConfig, error) {
 	cfg.AuthKey = strings.TrimSpace(cfg.AuthKey)
 	cfg.ControlURL = strings.TrimSpace(cfg.ControlURL)
 
-	if _, err := parseHTTPSMode(cfg.HTTPS); err != nil {
-		return WireConfig{}, err
-	}
-
 	cfg.BackendAddr = strings.TrimSpace(cfg.BackendAddr)
 	if cfg.BackendAddr != "" {
 		if err := validateBackendAddr(cfg.BackendAddr); err != nil {
@@ -99,8 +95,21 @@ func ParseWireConfig(data []byte) (WireConfig, error) {
 		}
 	}
 
+	if _, err := parseHTTPSMode(cfg.HTTPS); err != nil {
+		return WireConfig{}, err
+	}
+
 	if len(cfg.TCP) == 0 && cfg.BackendAddr == "" {
 		return WireConfig{}, fmt.Errorf("%w: backend_addr or at least one tcp forward is required", tssp.ErrConfig)
+	}
+
+	// This is the last moment the collision can be caught before anything is
+	// created: Up makes the state directory, takes the flock, and enrolls, and
+	// an auth key spent on a config error is spent for good. Serve checks the
+	// same thing again for a library caller, which never passes through here.
+	forwards := cfg.Config().TCP
+	if err := tssp.ValidateTCPForwards(forwards, cfg.BackendAddr != ""); err != nil {
+		return WireConfig{}, err
 	}
 
 	return cfg, nil
