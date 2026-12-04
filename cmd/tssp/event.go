@@ -135,9 +135,9 @@ func (e *emitter) error(message string) {
 	e.write(errorEvent{Event: "error", Message: message})
 }
 
-// runningEventFrom renders the snapshot the Node took in Up. The CLI uses
-// this from OnServing; runningEventFor is its status-view counterpart and the
-// two must stay byte-compatible.
+// runningEventFrom renders the snapshot the Node took in Up, which is what
+// OnServing hands over. The CLI never builds an event from a status view, so
+// this is the only path that produces a `running` line.
 func runningEventFrom(running tssp.Running) runningEvent {
 	event := runningEvent{
 		Event:   "running",

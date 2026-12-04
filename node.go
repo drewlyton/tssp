@@ -301,7 +301,7 @@ func (n *Node) Up(ctx context.Context) error {
 				return err
 			}
 
-			running, err := RunningFromStatus(status, plan.TLS, n.cfg.TCP)
+			running, err := runningFromStatus(status, plan.TLS, n.cfg.TCP)
 			if err != nil {
 				return err
 			}
@@ -681,11 +681,11 @@ func redirectHandler(baseURL string) http.Handler {
 	})
 }
 
-// RunningFromStatus snapshots what a caller needs to advertise the node from a
+// runningFromStatus snapshots what a caller needs to advertise the node from a
 // status view: Up takes the snapshot it later reports, and a caller that
 // already holds a status can resolve the same values. The status view is only
 // valid for this call, so everything is copied.
-func RunningFromStatus(status *ipnstate.Status, tls bool, forwards []TCPForward) (Running, error) {
+func runningFromStatus(status *ipnstate.Status, tls bool, forwards []TCPForward) (Running, error) {
 	if status == nil || status.Self == nil {
 		return Running{}, errors.New("tailscale status has no self node")
 	}
