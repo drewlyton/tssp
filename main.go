@@ -207,12 +207,12 @@ func runNode(ctx context.Context, cfg Config, backendAddr string, out *emitter, 
 	defer node.Close()
 
 	if err := node.Up(ctx); err != nil {
+		// A shutdown that arrives while the node is still enrolling is a clean
+		// exit, not a failure to report and retry.
+		if errors.Is(err, context.Canceled) {
+			return nil
+		}
 		return err
-	}
-	// A shutdown that arrives while the node is still enrolling is a clean
-	// exit, not a Serve-before-Up mistake.
-	if ctx.Err() != nil {
-		return nil
 	}
 
 	var handler http.Handler

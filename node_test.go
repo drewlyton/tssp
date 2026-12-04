@@ -672,3 +672,29 @@ func TestServeTCPBindsForwardsAndReportsOnce(t *testing.T) {
 		t.Errorf("second serve error = %v, want ErrAlreadyServing", err)
 	}
 }
+
+// A cancelled Up must report the cancellation, not success. A caller that read
+// nil as "the node is up" would call Serve and get ErrNotUp, which names the
+// wrong problem and hides the shutdown it actually asked for.
+func TestUpReportsContextCancellationInsteadOfSuccess(t *testing.T) {
+	cfg, err := normalizeConfig(Config{StateDir: t.TempDir(), Hostname: "cancel-test"})
+	if err != nil {
+		t.Fatalf("normalizeConfig: %v", err)
+	}
+
+	node, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer node.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := node.Up(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Up on a cancelled context = %v, want context.Canceled", err)
+	}
+	if err := node.Serve(context.Background(), http.NotFoundHandler()); !errors.Is(err, ErrNotUp) {
+		t.Errorf("Serve after a cancelled Up = %v, want ErrNotUp", err)
+	}
+}

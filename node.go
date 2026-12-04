@@ -236,7 +236,10 @@ func (n *Node) Up(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			// Not a clean stop: the node never became usable, and a caller that
+			// treated nil as success would go on to fail in Serve with ErrNotUp
+			// for a reason it cannot see.
+			return ctx.Err()
 
 		case err := <-n.connectErr:
 			n.connectErr = nil
@@ -254,7 +257,9 @@ func (n *Node) Up(ctx context.Context) error {
 			status, err := client.StatusWithoutPeers(ctx)
 			if err != nil {
 				if ctx.Err() != nil {
-					return nil
+					// The poll failed because the caller gave up, not because the
+					// node is ready: report the reason Up did not finish.
+					return ctx.Err()
 				}
 				n.logf("tssp: status: %v", err)
 				continue
