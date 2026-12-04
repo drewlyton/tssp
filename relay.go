@@ -27,6 +27,15 @@ type tcpRelay struct {
 	cancel  context.CancelFunc
 	ctx     context.Context
 	closing chan struct{}
+
+	// shutdownOnce makes shutdown idempotent. Close can run concurrently with a
+	// Serve still inside bindTCP, and closing the channel twice would panic
+	// inside the importing program.
+	shutdownOnce sync.Once
+	// listeners are kept so a bind that fails partway can close the ones that
+	// succeeded instead of leaving a published port accepting connections.
+	mu        sync.Mutex
+	listeners []net.Listener
 }
 
 func newTCPRelay(logf logger) *tcpRelay {
@@ -43,15 +52,34 @@ func newTCPRelay(logf logger) *tcpRelay {
 // serve binds one listener per forward and only then returns, so the caller can
 // publish `running` knowing every published port accepts a connection.
 func (r *tcpRelay) serve(server tailnetListener, forwards []TCPForward) error {
+	bound := make([]net.Listener, 0, len(forwards))
 	for _, forward := range forwards {
 		listener, err := server.Listen("tcp", fmt.Sprintf(":%d", forward.ListenPort))
 		if err != nil {
+			closeAll(bound)
 			return fmt.Errorf("listen tcp :%d: %w", forward.ListenPort, err)
 		}
+		bound = append(bound, listener)
+	}
+
+	r.mu.Lock()
+	r.listeners = append(r.listeners, bound...)
+	r.mu.Unlock()
+
+	for i, forward := range forwards {
 		r.logf("tssp: forwarding tcp :%d to %s", forward.ListenPort, forward.Target)
-		go r.acceptLoop(listener, forward)
+		go r.acceptLoop(bound[i], forward)
 	}
 	return nil
+}
+
+// closeAll closes whatever a partial bind already opened. A listener left
+// accepting after the caller was told the bind failed is worse than the
+// failure itself: the port looks published and nothing is relaying.
+func closeAll(listeners []net.Listener) {
+	for _, listener := range listeners {
+		_ = listener.Close()
+	}
 }
 
 func (r *tcpRelay) acceptLoop(listener net.Listener, forward TCPForward) {
@@ -130,19 +158,27 @@ func (r *tcpRelay) report(err error) {
 }
 
 // shutdown stops new connections, waits briefly for in-flight relays, then
-// aborts whatever is left.
+// aborts whatever is left. It is safe to call more than once and concurrently
+// with serve, because Close and Serve can overlap.
 func (r *tcpRelay) shutdown(timeout time.Duration) {
-	close(r.closing)
-	r.cancel()
+	r.shutdownOnce.Do(func() {
+		close(r.closing)
+		r.cancel()
 
-	done := make(chan struct{})
-	go func() {
-		r.wg.Wait()
-		close(done)
-	}()
+		r.mu.Lock()
+		listeners := r.listeners
+		r.mu.Unlock()
+		closeAll(listeners)
 
-	select {
-	case <-done:
-	case <-time.After(timeout):
-	}
+		done := make(chan struct{})
+		go func() {
+			r.wg.Wait()
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(timeout):
+		}
+	})
 }

@@ -217,10 +217,27 @@ func (n *Node) Up(ctx context.Context) error {
 		// a restart repeats, so it keeps the configuration exit status.
 		return classify(ErrConfig, err)
 	}
+
+	// Everything Up acquires past this point is unwound by the defer until Up
+	// succeeds. A failed Up that kept the lock would make the caller's next
+	// attempt report ErrLocked, which names the wrong problem, and the lock
+	// outlives the process that leaked it.
+	started := false
+	defer func() {
+		if started {
+			return
+		}
+		n.teardown()
+	}()
+
+	n.mu.Lock()
 	n.lock = lock
+	n.mu.Unlock()
 
 	server := newTailscaleServer(n.cfg, n.logf)
+	n.mu.Lock()
 	n.server = server
+	n.mu.Unlock()
 	if err := server.Start(); err != nil {
 		// A start failure is local setup: an unusable state directory, a
 		// missing log policy, or a backend initialization failure. Restarting
@@ -233,22 +250,40 @@ func (n *Node) Up(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("tsnet local client: %w", err)
 	}
+
+	connectErr := make(chan error, 1)
+	n.mu.Lock()
+	closed := n.done
 	n.client = client
 	n.listen = server
-
 	n.servers = &httpServers{
 		logf:    n.logf,
 		verbose: n.cfg.Verbose,
 		errs:    make(chan error, 1),
 	}
 	n.relay = newTCPRelay(n.logf)
+	n.connectErr = connectErr
+	n.mu.Unlock()
+
+	// The enrol loop is cancelled by whichever comes first, the caller's
+	// context or Close, so a closed node stops polling immediately.
+	upCtx, upCancel := context.WithCancel(ctx)
+	defer upCancel()
+	go func() {
+		select {
+		case <-closed:
+			upCancel()
+		case <-upCtx.Done():
+		}
+	}()
 
 	// Up blocks until the node is authorized; a terminal backend error is only
-	// visible here, so the status poll alone is not enough.
-	n.connectErr = make(chan error, 1)
+	// visible here, so the status poll alone is not enough. The goroutine
+	// writes to its own channel and never through the Node, so it cannot race
+	// a Close that has already cleared the field.
 	go func() {
-		_, err := server.Up(ctx)
-		n.connectErr <- err
+		_, err := server.Up(upCtx)
+		connectErr <- err
 	}()
 
 	startedAt := time.Now()
@@ -266,8 +301,18 @@ func (n *Node) Up(ctx context.Context) error {
 			// for a reason it cannot see.
 			return ctx.Err()
 
-		case err := <-n.connectErr:
-			n.connectErr = nil
+		case <-closed:
+			// Close is the caller saying it is done with this node, so an Up
+			// still enrolling has to stop instead of polling forever.
+			return ErrClosed
+
+		case err := <-connectErr:
+			if upCtx.Err() != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return ErrClosed
+			}
 			if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 				// Up only returns once the backend gives up: a rejected or
 				// expired auth key, a control server that refuses the node, or
@@ -279,12 +324,15 @@ func (n *Node) Up(ctx context.Context) error {
 		case <-poll.C:
 			poll.Reset(statusPollInterval)
 
-			status, err := client.StatusWithoutPeers(ctx)
+			status, err := client.StatusWithoutPeers(upCtx)
 			if err != nil {
 				if ctx.Err() != nil {
 					// The poll failed because the caller gave up, not because the
 					// node is ready: report the reason Up did not finish.
 					return ctx.Err()
+				}
+				if errors.Is(err, context.Canceled) || upCtx.Err() != nil {
+					return ErrClosed
 				}
 				n.logf("tssp: status: %v", err)
 				continue
@@ -304,8 +352,11 @@ func (n *Node) Up(ctx context.Context) error {
 
 			// Report a refusal before deciding anything else, so it reaches the
 			// operator alongside the URL rather than after they have shared it.
-			n.tagsMismatch = unappliedTags(n.cfg.Tags, status)
-			if msg := tagMismatchWarning(n.tagsMismatch, status); msg != "" {
+			missing := unappliedTags(n.cfg.Tags, status)
+			n.mu.Lock()
+			n.tagsMismatch = missing
+			n.mu.Unlock()
+			if msg := tagMismatchWarning(missing, status); msg != "" {
 				n.logf("%s", msg)
 			}
 
@@ -334,11 +385,12 @@ func (n *Node) Up(ctx context.Context) error {
 				n.logf("%s", plan.Warning)
 			}
 
+			n.mu.Lock()
 			n.plan = plan
 			n.running = running
-			n.mu.Lock()
 			n.up = true
 			n.mu.Unlock()
+			started = true
 			n.startWatcher()
 			return nil
 		}
@@ -347,21 +399,39 @@ func (n *Node) Up(ctx context.Context) error {
 
 func (n *Node) startWatcher() {
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+
+	n.mu.Lock()
+	// Close may already have run while Up was still enrolling. Starting a
+	// watcher now would leak a goroutine and a status poll for the life of the
+	// importing process, so the watcher is only started for a node that is
+	// still open, and it is registered before it runs.
+	if n.closed {
+		n.mu.Unlock()
+		cancel()
+		close(done)
+		return
+	}
 	n.watchCancel = cancel
-	n.watchDone = make(chan struct{})
-	go n.watch(ctx)
+	n.watchDone = done
+	n.mu.Unlock()
+
+	go n.watch(ctx, done)
 }
 
 // watch keeps the login URL current and turns a terminal backend error after
 // Up into one Serve can return. It outlives Up's context on purpose: Up may be
 // called with a short setup context, while the node keeps running.
-func (n *Node) watch(ctx context.Context) {
-	defer close(n.watchDone)
+func (n *Node) watch(ctx context.Context, done chan struct{}) {
+	defer close(done)
 
 	ticker := time.NewTicker(statusPollInterval)
 	defer ticker.Stop()
 
+	n.mu.Lock()
 	connectErr := n.connectErr
+	client := n.client
+	n.mu.Unlock()
 	for {
 		select {
 		case <-ctx.Done():
@@ -372,14 +442,11 @@ func (n *Node) watch(ctx context.Context) {
 			if !ok || err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) {
 				continue
 			}
-			n.mu.Lock()
-			n.backendErr = connectError(n.cfg, err)
-			n.mu.Unlock()
-			close(n.backendFailed)
+			n.failBackend(connectError(n.cfg, err))
 			return
 
 		case <-ticker.C:
-			status, err := n.client.StatusWithoutPeers(ctx)
+			status, err := client.StatusWithoutPeers(ctx)
 			if err != nil {
 				if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 					return
@@ -390,6 +457,20 @@ func (n *Node) watch(ctx context.Context) {
 			n.publishAuthURL(status.AuthURL)
 		}
 	}
+}
+
+// failBackend records a terminal backend error and wakes anything waiting in
+// wait. It closes backendFailed exactly once, because Up and the watcher can
+// each be the one to observe the failure.
+func (n *Node) failBackend(err error) {
+	n.mu.Lock()
+	if n.backendErr != nil {
+		n.mu.Unlock()
+		return
+	}
+	n.backendErr = err
+	close(n.backendFailed)
+	n.mu.Unlock()
 }
 
 // publishAuthURL deduplicates at the node, so a callback sees one call per
@@ -439,7 +520,7 @@ func (n *Node) Serve(ctx context.Context, handler http.Handler) error {
 	if err := n.beginServing(); err != nil {
 		return err
 	}
-	if err := n.bindHTTP(n.listen, handler); err != nil {
+	if err := n.bindHTTP(n.listenSeam(), handler); err != nil {
 		return err
 	}
 	return n.wait(ctx)
@@ -458,10 +539,19 @@ func (n *Node) ServeTCP(ctx context.Context) error {
 	if err := n.beginServing(); err != nil {
 		return err
 	}
-	if err := n.bindTCP(n.listen); err != nil {
+	if err := n.bindTCP(n.listenSeam()); err != nil {
 		return err
 	}
 	return n.wait(ctx)
+}
+
+// listenSeam returns the tailnet listener Up created, for a caller that has
+// already passed requireUp. It is read under the mutex because a concurrent
+// Close clears it.
+func (n *Node) listenSeam() tailnetListener {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.listen
 }
 
 func (n *Node) requireUp() error {
@@ -489,27 +579,38 @@ func (n *Node) beginServing() error {
 // bindHTTP binds every listener in the plan before reporting, so a caller
 // never advertises a URL or port that cannot accept a connection.
 func (n *Node) bindHTTP(tn tailnetListener, handler http.Handler) error {
-	if n.plan.TLS {
+	n.mu.Lock()
+	plan, servers, relay := n.plan, n.servers, n.relay
+	n.mu.Unlock()
+
+	if plan.TLS {
 		tlsListener, err := tn.ListenTLS("tcp", listenAddrHTTPS)
 		if err != nil {
 			return fmt.Errorf("listen tls: %w", err)
 		}
-		n.servers.start(tlsListener, handler)
+		servers.start(tlsListener, handler)
 
 		redirectListener, err := tn.Listen("tcp", listenAddrHTTP)
 		if err != nil {
+			// The TLS listener is already accepting; leaving it up would serve
+			// https for a node the caller was told failed, so the partial bind
+			// is closed before the error is reported.
+			servers.shutdown()
 			return fmt.Errorf("listen redirect: %w", err)
 		}
-		n.servers.start(redirectListener, redirectHandler(n.running.URL))
+		servers.start(redirectListener, redirectHandler(n.URL()))
 	} else {
 		listener, err := tn.Listen("tcp", listenAddrHTTP)
 		if err != nil {
 			return fmt.Errorf("listen: %w", err)
 		}
-		n.servers.start(listener, handler)
+		servers.start(listener, handler)
 	}
 
-	if err := n.relay.serve(tn, n.cfg.TCP); err != nil {
+	if err := relay.serve(tn, n.cfg.TCP); err != nil {
+		// Same reasoning as above: a forward that failed to bind must not
+		// leave the HTTP listeners up for a node reported as failed.
+		servers.shutdown()
 		return err
 	}
 	n.reportServing()
@@ -517,7 +618,11 @@ func (n *Node) bindHTTP(tn tailnetListener, handler http.Handler) error {
 }
 
 func (n *Node) bindTCP(tn tailnetListener) error {
-	if err := n.relay.serve(tn, n.cfg.TCP); err != nil {
+	n.mu.Lock()
+	relay := n.relay
+	n.mu.Unlock()
+
+	if err := relay.serve(tn, n.cfg.TCP); err != nil {
 		return err
 	}
 	n.reportServing()
@@ -526,7 +631,7 @@ func (n *Node) bindTCP(tn tailnetListener) error {
 
 func (n *Node) reportServing() {
 	if n.cfg.OnServing != nil {
-		n.cfg.OnServing(n.running)
+		n.cfg.OnServing(n.snapshot())
 	}
 }
 
@@ -534,16 +639,24 @@ func (n *Node) reportServing() {
 // clean shutdown returns nil; a listener that dies after binding is the
 // error a supervisor retries.
 func (n *Node) wait(ctx context.Context) error {
+	n.mu.Lock()
+	servers, relay, backendFailed, done := n.servers, n.relay, n.backendFailed, n.done
+	n.mu.Unlock()
+
+	if servers == nil || relay == nil {
+		return ErrNotUp
+	}
+
 	select {
 	case <-ctx.Done():
 		return nil
-	case <-n.done:
+	case <-done:
 		return nil
-	case err := <-n.servers.errs:
+	case err := <-servers.errs:
 		return err
-	case err := <-n.relay.errs:
+	case err := <-relay.errs:
 		return err
-	case <-n.backendFailed:
+	case <-backendFailed:
 		n.mu.Lock()
 		err := n.backendErr
 		n.mu.Unlock()
@@ -562,40 +675,61 @@ func (n *Node) Close() error {
 	}
 	n.closed = true
 	close(n.done)
-	watchCancel := n.watchCancel
-	watchDone := n.watchDone
 	n.mu.Unlock()
 
+	n.teardown()
+	return nil
+}
+
+// teardown releases everything a node may be holding. Close calls it, and so
+// does a failed Up, so both paths release the same things and an overlapping
+// pair releases them once: every step is either idempotent or takes the field
+// under the mutex before acting on it.
+func (n *Node) teardown() {
+	n.mu.Lock()
+	watchCancel, watchDone := n.watchCancel, n.watchDone
+	servers, relay := n.servers, n.relay
+	lock, server := n.lock, n.server
+	n.watchCancel, n.watchDone = nil, nil
+	n.servers, n.relay = nil, nil
+	n.lock, n.server = nil, nil
+	n.mu.Unlock()
+
+	// The watcher stops before the server it polls, so it cannot observe a
+	// closed client. A node closed while Up was still enrolling never had one.
 	if watchCancel != nil {
 		watchCancel()
 	}
 	if watchDone != nil {
 		<-watchDone
 	}
-	if n.servers != nil {
-		n.servers.shutdown()
+	if servers != nil {
+		servers.shutdown()
 	}
-	if n.relay != nil {
-		n.relay.shutdown(shutdownTimeout)
+	if relay != nil {
+		relay.shutdown(shutdownTimeout)
 	}
-	if n.lock != nil {
-		n.lock.release()
-		n.lock = nil
+	if lock != nil {
+		lock.release()
 	}
-	if n.server != nil {
-		n.server.Close()
-		n.server = nil
+	if server != nil {
+		// No logout: closing the listeners and the server lets an ephemeral
+		// node be reaped by control while a quick restart with the same
+		// directory reuses the name and URL.
+		server.Close()
 	}
-	return nil
 }
 
 // WhoIs resolves the tailnet peer behind remoteAddr. It is the only Node
 // method the proxy needs.
 func (n *Node) WhoIs(ctx context.Context, remoteAddr string) (UserIdentity, error) {
-	if n.client == nil {
+	n.mu.Lock()
+	client := n.client
+	n.mu.Unlock()
+	if client == nil {
 		return UserIdentity{}, ErrNotUp
 	}
-	response, err := n.client.WhoIs(ctx, remoteAddr)
+	response, err := client.WhoIs(ctx, remoteAddr)
 	if err != nil {
 		return UserIdentity{}, err
 	}
@@ -620,26 +754,39 @@ func (n *Node) StateDir() string { return n.cfg.StateDir }
 func (n *Node) Hostname() string { return n.cfg.Hostname }
 
 // URL is the advertised HTTP URL, empty for a TCP-only node and before Up.
-func (n *Node) URL() string { return n.running.URL }
+func (n *Node) URL() string { return n.snapshot().URL }
 
 // DNSName is the joined name without its trailing dot, for example
 // preview.tailnet.ts.net. It is empty before Up and when the tailnet gives the
 // node no MagicDNS name.
-func (n *Node) DNSName() string { return n.running.DNSName }
+func (n *Node) DNSName() string { return n.snapshot().DNSName }
 
 // IPs is a copy of the node's tailnet addresses, empty before Up. They are
 // usable even when the node has no DNS name.
-func (n *Node) IPs() []string { return append([]string(nil), n.running.IPs...) }
+func (n *Node) IPs() []string { return append([]string(nil), n.snapshot().IPs...) }
 
 // Tags returns the tags control actually applied, which can differ from the
 // requested set.
-func (n *Node) Tags() []string { return append([]string(nil), n.running.Tags...) }
+func (n *Node) Tags() []string { return append([]string(nil), n.snapshot().Tags...) }
 
 // TagMismatch returns requested tags control did not apply.
-func (n *Node) TagMismatch() []string { return append([]string(nil), n.tagsMismatch...) }
+func (n *Node) TagMismatch() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]string(nil), n.tagsMismatch...)
+}
 
 // KeyExpiry is zero when the node has none.
-func (n *Node) KeyExpiry() time.Time { return n.running.KeyExpiry }
+func (n *Node) KeyExpiry() time.Time { return n.snapshot().KeyExpiry }
+
+// snapshot is the identity Up recorded, read under the mutex so an accessor
+// called while Up is finishing or Close is tearing down sees one whole value
+// rather than a partly written one.
+func (n *Node) snapshot() Running {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.running
+}
 
 // tailnetListener is the subset of *tsnet.Server that Serve needs. Tests
 // substitute loopback listeners so the bind-then-report path is hermetic.
@@ -652,6 +799,10 @@ type httpServers struct {
 	logf    logger
 	verbose bool
 	servers []*http.Server
+	// listeners are kept so shutdown closes the socket itself. A server that
+	// is only Shutdown can keep accepting for the length of the drain, and a
+	// listener bound before a later bind failed would otherwise never close.
+	listeners []net.Listener
 	// A listener that stops serving usually means the node needs to reconnect,
 	// so Serve takes the error and a fresh process tries again.
 	errs chan error
@@ -666,6 +817,7 @@ func (h *httpServers) start(listener net.Listener, handler http.Handler) {
 		ErrorLog:          serverErrorLog(h.logf, h.verbose),
 	}
 	h.servers = append(h.servers, httpServer)
+	h.listeners = append(h.listeners, listener)
 
 	go func() {
 		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -705,12 +857,18 @@ func (w serverErrorWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// shutdown drains every server and then closes its listener. The close is not
+// redundant: Shutdown waits for in-flight requests, and a listener left open
+// during that wait keeps accepting new ones.
 func (h *httpServers) shutdown() {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
 	for _, httpServer := range h.servers {
 		_ = httpServer.Shutdown(ctx)
+	}
+	for _, listener := range h.listeners {
+		_ = listener.Close()
 	}
 }
 

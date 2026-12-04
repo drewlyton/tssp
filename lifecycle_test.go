@@ -1,0 +1,135 @@
+package tssp
+
+// lifecycle_test.go pins the failure paths of the node lifecycle. Each test
+// here reproduces a way an embedded node could hurt its host: a lock that
+// outlived a failed Up, a panic inside the library, and listeners left
+// accepting traffic for a node the caller was told had failed.
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/netip"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"tailscale.com/ipn/ipnstate"
+)
+
+// A failed Up must release the lock it took. Otherwise the caller's next
+// attempt reports ErrLocked, which blames the machine for a shutdown the caller
+// itself asked for, and the lock stays held for the life of the process.
+func TestFailedUpReleasesTheLock(t *testing.T) {
+	dir := t.TempDir()
+	node, err := New(Config{StateDir: dir, Hostname: "leak"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer node.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := node.Up(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Up on a cancelled context = %v, want context.Canceled", err)
+	}
+
+	// A restart in the same process is the case that used to fail: the previous
+	// attempt must not still own the directory.
+	lock, err := acquireStateLock(filepath.Join(dir, "leak"))
+	if err != nil {
+		t.Fatalf("acquire after a failed Up: %v", err)
+	}
+	lock.release()
+}
+
+// Close while Up is still enrolling must not panic, must not deadlock, and must
+// leave Up reporting why it did not finish.
+func TestCloseDuringUpIsSafe(t *testing.T) {
+	for i := 0; i < 5; i++ {
+		dir := t.TempDir()
+		node, err := New(Config{
+			StateDir: dir, Hostname: "race",
+			ControlURL: "http://127.0.0.1:1",
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		upDone := make(chan error, 1)
+		go func() { upDone <- node.Up(context.Background()) }()
+
+		// Wait for Up to have taken the lock, so Close really does overlap the
+		// enrol path rather than racing an empty node.
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			if _, err := acquireStateLock(filepath.Join(dir, "race")); errors.Is(err, ErrLocked) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("Up never took the lock")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		if err := node.Close(); err != nil {
+			t.Fatalf("Close during Up: %v", err)
+		}
+		if err := node.Close(); err != nil {
+			t.Fatalf("second Close during Up: %v", err)
+		}
+
+		select {
+		case <-upDone:
+		case <-time.After(10 * time.Second):
+			t.Fatal("Up never returned after Close")
+		}
+
+		if got := node.URL(); got != "" {
+			t.Errorf("URL after a closed Up = %q, want empty", got)
+		}
+	}
+}
+
+// A bind that fails partway must not leave earlier listeners accepting. A port
+// that answers for a node the caller was told had failed is worse than the
+// failure: nothing is relaying, and the caller has no way to tell.
+func TestPartialBindFailureClosesWhatItBound(t *testing.T) {
+	fake := &fakeTailnet{failNext: false, failAt: 2} // TLS binds, the :80 redirect fails
+	status := &ipnstate.Status{
+		TailscaleIPs:   []netip.Addr{netip.MustParseAddr("100.64.0.9")},
+		CurrentTailnet: &ipnstate.TailnetStatus{MagicDNSEnabled: true},
+		CertDomains:    []string{"preview.tailnet.ts.net"},
+		BackendState:   "Running",
+		Self:           &ipnstate.PeerStatus{DNSName: "preview.tailnet.ts.net."},
+		AuthURL:        "",
+	}
+
+	node, served := testServingNode(t, Config{HTTPS: HTTPSOn}, fake, status)
+	node.up = true
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := node.Serve(ctx, http.NotFoundHandler()); err == nil {
+		t.Fatal("Serve succeeded with a failing bind, want an error")
+	}
+	if len(*served) != 0 {
+		t.Errorf("OnServing fired %d times after a failed bind, want 0", len(*served))
+	}
+
+	for _, listener := range fake.boundListeners() {
+		if _, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second); err == nil {
+			t.Errorf("listener %s still accepts connections after the bind failed", listener.Addr())
+		}
+	}
+}
+
+// shutdown is reached from Close and from a failed bind, so it has to tolerate
+// being run twice: closing a channel twice would panic in the host process.
+func TestRelayShutdownIsIdempotent(t *testing.T) {
+	relay := newTCPRelay(t.Logf)
+	relay.shutdown(time.Second)
+	relay.shutdown(time.Second)
+}

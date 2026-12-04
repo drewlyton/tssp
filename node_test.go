@@ -217,17 +217,35 @@ type fakeTailnet struct {
 	mu       sync.Mutex
 	calls    []string
 	failNext bool
+	// failAt fails the Nth bind, so a partial bind can be reproduced.
+	failAt int
+	// bound records the listeners that were handed out, so a test can ask
+	// whether one is still accepting after the caller saw a failure.
+	bound []net.Listener
 }
 
 func (f *fakeTailnet) listen(network, addr string) (net.Listener, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, addr)
-	if f.failNext {
+	if f.failNext || (f.failAt > 0 && len(f.calls) == f.failAt) {
 		f.failNext = false
 		return nil, errors.New("bind failed")
 	}
-	return net.Listen("tcp", "127.0.0.1:0")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	f.bound = append(f.bound, listener)
+	return listener, nil
+}
+
+// boundListeners is what a test asks when it needs to know whether a listener
+// survived a failure.
+func (f *fakeTailnet) boundListeners() []net.Listener {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]net.Listener(nil), f.bound...)
 }
 
 func (f *fakeTailnet) Listen(network, addr string) (net.Listener, error) {
